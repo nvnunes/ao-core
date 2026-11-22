@@ -25,7 +25,7 @@ from ._metric_covariance import (
 )
 from ._sampling_grid import SamplingSettings
 from ._units import _PhysicalRecord, _quantity, validate_float_dtype
-from .atmosphere import _project_zenith_atmosphere
+from .atmosphere import project_atmosphere
 from .config import Configuration
 from .control import integrator_noise_lags
 from .pupil import ARCSEC, make_pupil, optical_pupil
@@ -225,7 +225,7 @@ def _project_sampling_configuration(config):
     atmosphere = _required(
         config.atmosphere, "Atmosphere", "reference_wavelength", "layer_heights"
     )
-    atmosphere, airmass = _project_zenith_atmosphere(
+    atmosphere, airmass = project_atmosphere(
         atmosphere, config.telescope.zenith_angle
     )
     high_order = _required(config.high_order_sources, "Beacon geometry", "height")

@@ -7,8 +7,8 @@ from astropy import units as u
 
 from ._ho_reconstruction import piston_filter
 from .atmosphere import (
-    _project_zenith_atmosphere,
     frozen_flow_frequency,
+    project_atmosphere,
     von_karman_spectrum,
 )
 
@@ -68,7 +68,7 @@ def phase_layers(
     See Eqs. (1)–(8) for finite-source footprint contraction and
     translation. [Plantet et al. (2022)](https://arxiv.org/pdf/2209.00931)
     """
-    atmosphere, _ = _project_zenith_atmosphere(
+    atmosphere, _ = project_atmosphere(
         config.atmosphere, config.telescope.zenith_angle
     )
     if any(

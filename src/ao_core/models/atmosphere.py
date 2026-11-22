@@ -8,8 +8,11 @@ import numpy as np
 from astropy import units as u
 from scipy.special import gamma, kv
 
+from .config import AtmosphereConfig
+
 __all__ = [
     "frozen_flow_frequency",
+    "project_atmosphere",
     "von_karman_spectrum",
 ]
 
@@ -17,12 +20,40 @@ VK_COEFFICIENT = 0.022895587108555225
 _KOLMOGOROV_INDEX = 5 / 6
 
 
-def _project_zenith_atmosphere(atmosphere, angle):
-    """Apply caller zenith angle to vertical heights and turbulence strength.
+def project_atmosphere(
+    atmosphere: AtmosphereConfig, angle: u.Quantity | None
+) -> tuple[AtmosphereConfig, float]:
+    """Project a zenith profile to one observing angle and return its airmass.
 
-    See Eq. (1) for the conversion from Kolmogorov seeing to the
-    Fried parameter. [Martinez et al. (2010)](https://arxiv.org/pdf/1003.4593)
+    Heights scale by sec(angle), and the Fried parameter by sec(angle)**(-3/5).
+    Seeing, when supplied, defines the zenith Fried parameter at the configured
+    reference wavelength. Winds retain their configured transverse directions
+    and speeds. Apply this operation once to a nominal profile; it does not
+    infer whether an input profile has already been projected. None means
+    zenith. The returned immutable profile is independent of the input.
+
+    Args:
+        atmosphere: Nominal zenith atmosphere with layer heights and either
+            a Fried parameter or seeing, at its reference wavelength.
+        angle: Scalar angular quantity in [0,90) degrees, or None for zenith.
+
+    Returns:
+        Projected atmosphere and dimensionless scalar airmass.
+
+    Raises:
+        TypeError: If inputs are not the declared physical records/quantities.
+        ValueError: If required atmosphere fields or the observing angle are invalid.
+
+    See Eq. (1) for the seeing conversion. [Martinez et al. (2010)](https://arxiv.org/pdf/1003.4593)
     """
+    if not isinstance(atmosphere, AtmosphereConfig):
+        raise TypeError("atmosphere must be an AtmosphereConfig")
+    if angle is not None:
+        if not isinstance(angle, u.Quantity):
+            raise TypeError("angle must be an angular quantity")
+        radians = np.asarray(angle.to_value(u.rad))
+        if radians.ndim or not np.isfinite(radians) or not 0 <= radians < np.pi / 2:
+            raise ValueError("angle must be scalar and in [0,90) degrees")
     if atmosphere.reference_wavelength is None or atmosphere.layer_heights is None:
         raise ValueError("Atmosphere requires reference_wavelength and layer_heights")
     fried = atmosphere.fried_parameter

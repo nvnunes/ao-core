@@ -6,15 +6,31 @@ See the [Python reference](reference/api.md) for their public APIs.
 
 ## Scientific Components
 
-`PixelSpot` integrates an incident-normalized optical image over a 5×5
-detector at supplied angular offsets. The integral leaves flux in
+`project_atmosphere` in `ao_core.models.atmosphere` projects a nominal zenith
+profile once to the observing angle. It scales layer heights by airmass and
+the Fried parameter by airmass**(-3/5), retaining configured transverse winds.
+Supply either zenith Fried parameter or seeing at the reference wavelength.
+It returns the projected immutable profile and airmass.
+
+`PixelSpot` integrates an incident-normalized optical image over a centred
+square detector at supplied angular offsets. The integral leaves flux in
 incident-photon units, preserving cropping losses. `DirectCentroid` calculates
 thresholded centroid means and covariances using the conditional Poisson
 and read-noise moments. Its optional photon Jacobian uses the same
 denominator integral. For an incident-normalized supplied spot,
 `SuppliedImageModalResponse` transfers selected pupil-mode derivatives to
-the image and integrates them over aligned detector pixels. Multiply the
-integrated flux and its derivatives by the incident photons per frame.
+the image. Its `image_derivatives` method evaluates kernels at the supplied
+image's physical spatial frequencies, supporting odd/even dimensions and
+noninteger angular pixel-scale ratios. It returns signed image-grid derivatives
+without rebinning or renormalizing the supplied spot. Use `PixelSpot.flux` and
+`PixelSpot.derivative_flux` for the same detector integration of the spot and its
+derivatives. The `psf_derivatives` method combines transfer and detector
+integration when the image already uses the prepared optical Fourier grid.
+Aligned boundaries use exact block sums; fractional boundaries use the same
+cumulative-image integration. `psf_derivatives` returns incident-normalized
+fractions: multiply those values by photons per frame once. `PixelSpot.flux`
+and `PixelSpot.derivative_flux` already return photon counts for the photon
+expectation supplied to the spot; pass those counts directly.
 Evaluate `DirectCentroid.calculate(..., jacobian=True)` at those expected
 counts and contract its Jacobian with the photon-count derivatives. The sampling uncertainty model
 uses `sensor_response` with image-grid derivatives. It integrates those
@@ -63,6 +79,15 @@ that already includes the projection for the observing geometry.
 For custom metric covariance, use `phase_responses` to combine the modal
 basis, zero-lag covariance, metric influence kernels and pupil coherence.
 Pass those responses and the modal lag covariance to `metric_covariance`.
+
+Set `detector_pixels` from
+`configuration.low_order_detector.field_of_view.to_value(u.pix)`, converted
+to an integer, and pass the same value to `PixelSpot`, `DirectCentroid` and
+`centered_measurement_noise`. The shared configuration reads it from
+`[sensor_LO] FieldOfView`. All three default to five pixels per side.
+Pixel coordinates are centred for odd and even windows; flux and Jacobian
+pixel axes use row-major order. The Gaussian prior retains its wide reference
+field and supports windows up to 51 pixels per side.
 
 The lower-level controller kernels operate on numerical arrays.
 `integrator_transition` and `integrator_noise_covariance` assemble the

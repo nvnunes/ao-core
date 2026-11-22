@@ -3,6 +3,13 @@
 import numpy as np
 from scipy.special import erf, gammaln, ndtr
 
+from ._centroid import _detector_axis
+
+# Internal Gaussian normalization and detector-pixel integration sampling.
+_PRIOR_FIELD_PIXELS = 51
+_PRIOR_SAMPLES_PER_PIXEL = 4
+_PRIOR_FINE_PIXELS = _PRIOR_FIELD_PIXELS * _PRIOR_SAMPLES_PER_PIXEL
+
 
 def subtract_clip_moments(
     flux, threshold: float, ron: float, excess: float = 1.0
@@ -73,21 +80,26 @@ def centroid_noise_prior(
         not np.isfinite([photons, ee, fwhm_mas, pixel_scale_mas]).all()
         or min(photons, ee, fwhm_mas, pixel_scale_mas) <= 0
         or ee > 1
-        or not 0 < detector_pixels <= 51
+        or not 0 < detector_pixels <= _PRIOR_FIELD_PIXELS
     ):
         raise ValueError(
             "Positive finite prior values and valid detector size required"
         )
-    fine_axis = np.arange(204) - 101.5
+    fine_axis = np.arange(_PRIOR_FINE_PIXELS) - (_PRIOR_FINE_PIXELS - 1) / 2
     x, y = np.meshgrid(fine_axis, fine_axis)
-    sigma = fwhm_mas / 2.355 / (pixel_scale_mas / 4)
+    sigma = fwhm_mas / 2.355 / (pixel_scale_mas / _PRIOR_SAMPLES_PER_PIXEL)
     fine = np.exp(-(x * x + y * y) / (2 * sigma * sigma))
     fine *= ee * photons / fine.sum()
-    frame = fine.reshape(51, 4, 51, 4).sum(axis=(1, 3))
+    frame = fine.reshape(
+        _PRIOR_FIELD_PIXELS,
+        _PRIOR_SAMPLES_PER_PIXEL,
+        _PRIOR_FIELD_PIXELS,
+        _PRIOR_SAMPLES_PER_PIXEL,
+    ).sum(axis=(1, 3))
     mean, variance = subtract_clip_moments(frame, threshold_e, read_noise_e)
-    axis = np.arange(51) - 25
+    axis = np.arange(_PRIOR_FIELD_PIXELS) - _PRIOR_FIELD_PIXELS // 2
     selected = np.sort(np.argsort(np.abs(axis), kind="stable")[:detector_pixels])
-    mask = np.zeros((51, 51), dtype=bool)
+    mask = np.zeros((_PRIOR_FIELD_PIXELS, _PRIOR_FIELD_PIXELS), dtype=bool)
     mask[np.ix_(selected, selected)] = True
     mass = mean[mask].sum()
     if mass <= 0:
@@ -118,13 +130,23 @@ def centered_measurement_noise(
     angular_scale_mas: float,
     read_noise: float,
     threshold: float,
+    detector_pixels: int = 5,
 ) -> tuple[np.ndarray, dict[str, object]]:
     """Return C_eta^ctr and detector moments, with no fitted coefficients.
 
     Photons are incident counts per frame. angular_scale_mas is the native
     centroid-to-tilt normalization used to construct the reconstructor,
     rather than the fitted sensor response. All NGS inputs have length N.
+    ``detector_pixels`` is the number of pixels along each centred square
+    detector side, defaulting to five. Supply the same configured field of view
+    as for spot integration and centroid statistics. Odd and even sizes up to
+    51 pixels use the existing 204-sample wide-field Gaussian normalization.
     """
+    axis = _detector_axis(detector_pixels)
+    if detector_pixels > _PRIOR_FIELD_PIXELS:
+        raise ValueError(
+            f"detector_pixels must not exceed the {_PRIOR_FIELD_PIXELS}-pixel prior reference field"
+        )
     photons, ee, fwhm_mas = [
         np.atleast_1d(v).astype(float) for v in (photons, ee, fwhm_mas)
     ]
@@ -145,16 +167,26 @@ def centered_measurement_noise(
     if threshold < 0:
         raise ValueError("Native frame threshold must be nonnegative.")
     mean, variance = _subtract_clip_moments(np.array([0.0]), threshold, read_noise)
-    coordinates = np.arange(-101.5, 102.0)
+    coordinates = np.arange(_PRIOR_FINE_PIXELS) - (_PRIOR_FINE_PIXELS - 1) / 2
     moments, noise = [], []
-    x = np.broadcast_to(np.arange(-2, 3), (5, 5))
+    x = np.broadcast_to(axis, (detector_pixels, detector_pixels))
+    first = (_PRIOR_FINE_PIXELS - _PRIOR_SAMPLES_PER_PIXEL * detector_pixels) // 2
     for count, encircled, width in zip(photons, ee, fwhm_mas, strict=True):
-        sigma = width / 2.355 / (pixel_mas / 4)
+        sigma = width / 2.355 / (pixel_mas / _PRIOR_SAMPLES_PER_PIXEL)
         profile = np.exp(-(coordinates**2) / (2 * sigma**2))
         profile /= profile.sum()
-        binned = profile.reshape(51, 4).sum(axis=1)
-        moments.append(np.sum(binned * np.arange(-25, 26) ** 2))
-        frame = np.outer(binned[23:28], binned[23:28]) * count * encircled
+        binned = profile.reshape(_PRIOR_FIELD_PIXELS, _PRIOR_SAMPLES_PER_PIXEL).sum(
+            axis=1
+        )
+        field_axis = np.arange(_PRIOR_FIELD_PIXELS) - _PRIOR_FIELD_PIXELS // 2
+        moments.append(np.sum(binned * field_axis**2))
+        # Selecting fine samples before binning centres even windows correctly.
+        window = (
+            profile[first : first + _PRIOR_SAMPLES_PER_PIXEL * detector_pixels]
+            .reshape(detector_pixels, _PRIOR_SAMPLES_PER_PIXEL)
+            .sum(axis=1)
+        )
+        frame = np.outer(window, window) * count * encircled
         measured, pixel_variance = _subtract_clip_moments(frame, threshold, read_noise)
         mass = measured.sum()
         if mass <= 0:
@@ -183,8 +215,8 @@ def _subtract_clip_moments(flux: np.ndarray, threshold: float, ron: float):
     """Moments of max(Poisson(flux)+Normal(0,ron)-threshold,0).
 
     Match the native detector prior: Gaussian photon approximation at >=10
-    photons/pixel, otherwise sum Poisson orders 0..29. Only the central 5-by-5
-    mask is evaluated; pixels outside it cannot affect the centroid.
+    photons/pixel, otherwise sum Poisson orders 0..29. Only the selected detector
+    window is evaluated; pixels outside it cannot affect the centroid.
 
     See Eqs. (32)–(33) for the clipped-normal mean and variance.
     [Foi et al. (2008)](https://doi.org/10.1109/TIP.2008.2001399)

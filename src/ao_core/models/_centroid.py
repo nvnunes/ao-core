@@ -45,12 +45,18 @@ def _legendre_nodes(nodes):
     return points, weights
 
 
+def _detector_axis(detector_pixels):
+    """Return centred pixel coordinates for one side of a square window."""
+    _count(detector_pixels, "detector_pixels")
+    return np.arange(detector_pixels) - (detector_pixels - 1) / 2
+
+
 @lru_cache(maxsize=8)
-def _zero_offset_weights(length, pixel_mas, pitch_mas):
-    """Turn the cumulative cubic spline integral into five fixed pixel weights."""
+def _zero_offset_weights(length, pixel_mas, pitch_mas, detector_pixels):
+    """Turn the cumulative cubic spline integral into fixed detector-pixel weights."""
     grid = np.arange(length + 1)
     basis = make_interp_spline(grid, np.eye(len(grid)), axis=0)
-    lower = (np.arange(5) - 2.5) * pitch_mas / pixel_mas + length / 2
+    lower = (_detector_axis(detector_pixels) - 0.5) * pitch_mas / pixel_mas + length / 2
     upper = np.clip(lower + pitch_mas / pixel_mas, 0, length)
     difference = basis(upper) - basis(np.clip(lower, 0, length))
     # Image pixel i contributes to every cumulative value above i.
@@ -58,12 +64,15 @@ def _zero_offset_weights(length, pixel_mas, pitch_mas):
 
 
 class PixelSpot:
-    """Prepare a cumulative-image integral over a square 5-by-5 detector.
+    """Prepare a cumulative-image integral over a centred square detector.
 
     The optical image contains incident-normalized flux per pixel, in y/x
     order. Its sum can be below one when the optical image is cropped.
     Supply image and detector pixel scales as angles per pixel and incident
-    photon expectation in photons. Detector clipping preserves flux loss.
+    photon expectation in photons. ``detector_pixels`` is the number of pixels
+    along each detector side, defaulting to five. Callers obtain it from the
+    configured detector field of view in pixels. Coordinates are centred on
+    the window for both odd and even sizes. Clipping preserves flux loss.
     """
 
     def __init__(
@@ -72,6 +81,8 @@ class PixelSpot:
         pixel_scale: u.Quantity,
         photons: u.Quantity,
         detector_pitch: u.Quantity,
+        *,
+        detector_pixels: int = 5,
     ):
         image = np.asarray(image, float)
         if (
@@ -97,14 +108,17 @@ class PixelSpot:
         self.spline = RectBivariateSpline(
             np.arange(image.shape[0] + 1), np.arange(image.shape[1] + 1), cumulative
         )
+        axis = _detector_axis(detector_pixels)
+        self.detector_pixels = detector_pixels
         self.left, self.top = np.meshgrid(
-            (np.arange(5) - 2.5) * pitch_mas, (np.arange(5) - 2.5) * pitch_mas
+            (axis - 0.5) * pitch_mas, (axis - 0.5) * pitch_mas
         )
 
     def flux(self, offsets: u.Quantity) -> u.Quantity:
-        """Integrate flux in photons with shape (offsets, 25), in row-major order.
+        """Integrate flux in photons with shape (offsets, detector_pixels²).
 
         Offsets are angular x/y pairs with shape (2,) or (offsets, 2).
+        Detector pixels use row-major order.
         """
         r = _physical_values(offsets, u.mas, "offsets")
         if r.ndim not in (1, 2) or r.shape[-1] != 2:
@@ -132,7 +146,7 @@ class PixelSpot:
         """Integrate a signed optical response at zero offset.
 
         The input is in incident-normalized flux per pixel per unit perturbation,
-        with the same shape as the optical image. The (1, 25) result is in
+        with the same shape as the optical image. The (1, detector_pixels²) result is in
         photons for that perturbation. Apply any phase or displacement units
         associated with the perturbation separately.
         """
@@ -140,15 +154,14 @@ class PixelSpot:
         if derivative.shape != self.shape or not np.isfinite(derivative).all():
             raise ValueError("Expected a finite derivative on the optical image grid")
         y, x = (
-            _zero_offset_weights(length, self.pixel_mas, self.pitch_mas)
+            _zero_offset_weights(
+                length, self.pixel_mas, self.pitch_mas, self.detector_pixels
+            )
             for length in self.shape
         )
-        positive = self.photons * (y @ np.maximum(derivative, 0) @ x.T)
-        negative = self.photons * (y @ np.maximum(-derivative, 0) @ x.T)
-        if min(positive.min(), negative.min()) < -1e-6:
-            raise ValueError("Negative integrated pixel flux")
-        return (np.maximum(positive, 0) - np.maximum(negative, 0)).reshape(
-            1, 25
+        # A signed response is a linear integral, not a photon expectation.
+        return (self.photons * (y @ derivative @ x.T)).reshape(
+            1, self.detector_pixels**2
         ) * u.photon
 
 
@@ -207,9 +220,11 @@ def _centroid_jacobian(product, ratio, numerator, m0, d0, d1, coordinates, weigh
 class DirectCentroid:
     """Integrate moments and mean-response Jacobians for supplied pixel fluxes.
 
-    Flux arrays have shape (batch, 25) and are in photons. The calibrated
+    Flux arrays have shape (batch, detector_pixels²) and are in photons. The calibrated
     centroid conversion is a 2-by-2 angular-per-pixel matrix in x/y order.
-    Supply a scalar photon bound at least as large as every individual
+    ``detector_pixels`` is the number of pixels along each side of the centred
+    square window, defaulting to five. Use the same size as ``PixelSpot`` and
+    the noise prior. Supply a scalar photon bound at least as large as every individual
     pixel expectation, positive read noise and a threshold in electrons, and
     the number of denominator quadrature nodes.
     Rows with at least 1,000 expected detector photons use finite Laplace
@@ -234,6 +249,7 @@ class DirectCentroid:
         nodes: int = 128,
         *,
         bright_quadrature: Literal["auto", "detected_flux"] = "auto",
+        detector_pixels: int = 5,
     ):
         if bright_quadrature not in ("auto", "detected_flux"):
             raise ValueError("Unknown bright centroid quadrature policy")
@@ -248,7 +264,9 @@ class DirectCentroid:
             )
         if type(nodes) is not int or nodes < 1:
             raise ValueError("nodes must be a positive integer")
-        xx, yy = np.meshgrid(np.arange(5) - 2, np.arange(5) - 2)
+        axis = _detector_axis(detector_pixels)
+        self.detector_pixels = detector_pixels
+        xx, yy = np.meshgrid(axis, axis)
         self.coordinates = np.column_stack([xx.ravel(), yy.ravel()])
         self.read_noise = _scalar(read_noise, u.electron, "read_noise")
         self.threshold = _scalar(threshold, u.electron, "threshold")
@@ -280,7 +298,7 @@ class DirectCentroid:
         The fields are `mean` in mas and `covariance` in mas squared. With
         `diagnostics=True`, `mass_error` reports the integrated probability
         of a nonempty read minus its analytic value. If requested, `jacobian`
-        has shape (batch, 25, 2) in mas per expected photon. It differentiates
+        has shape (batch, detector_pixels², 2) in mas per expected photon. It differentiates
         the centroid at the selected quadrature nodes and weights. The
         finite-interval calculation holds that interval fixed.
         """
@@ -299,11 +317,13 @@ class DirectCentroid:
     def _calculate_counts(self, flux, *, jacobian=False, diagnostics=False):
         if (
             flux.ndim != 2
-            or flux.shape[1] != 25
+            or flux.shape[1] != self.detector_pixels**2
             or not np.isfinite(flux).all()
             or flux.min() < 0
         ):
-            raise ValueError("Expected finite nonnegative batch-by-25 pixel counts")
+            raise ValueError(
+                f"Expected finite nonnegative batch-by-{self.detector_pixels**2} pixel counts"
+            )
         total = flux.sum(axis=1)
         default_detector = (self.read_noise, self.threshold) == (0.5, 0.5)
         fixed = self.bright_quadrature == "detected_flux"
@@ -382,7 +402,8 @@ class DirectCentroid:
         C = self.conversion
         answer = {"mean": mean @ C.T, "covariance": C[None] @ covariance @ C.T[None]}
         check_mass = self.bright_quadrature == "auto" and (
-            self.read_noise, self.threshold
+            self.read_noise,
+            self.threshold,
         ) != (0.5, 0.5)
         if diagnostics or check_mass:
             # The full integral of E[W exp(-s W)] equals P(W > 0).

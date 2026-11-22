@@ -61,6 +61,7 @@ See the [PSF measurement reference](stats.md) for the `ao_core.stats` API.
     options:
       members:
         - frozen_flow_frequency
+        - project_atmosphere
         - von_karman_spectrum
 
 ::: ao_core.models.control

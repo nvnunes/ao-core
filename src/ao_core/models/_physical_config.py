@@ -167,7 +167,9 @@ class SourceConfig:
     Height is the supplied beacon height in metres, with zero representing a
     source at infinity in the existing INI convention. The optional zenith
     offsets (arcsec) and azimuths (degrees) retain the supplied polar
-    coordinates and determine the sky-plane directions. Missing values are None.
+    coordinates and determine the sky-plane directions. Magnitudes, when supplied,
+    follow the direction order. The magnitude zeropoint is the pre-aperture photon
+    flux per square metre per second at magnitude zero. Missing values are None.
     """
 
     directions: u.Quantity | None = None
@@ -175,6 +177,8 @@ class SourceConfig:
     height: u.Quantity | None = None
     zenith: u.Quantity | None = None
     azimuth: u.Quantity | None = None
+    magnitudes: u.Quantity | None = None
+    magnitude_zeropoint: u.Quantity | None = None
 
     def __post_init__(self):
         _quantities(
@@ -183,6 +187,8 @@ class SourceConfig:
             azimuth=(u.deg, 1),
             wavelengths=(u.m, 1),
             height=(u.m, 0),
+            magnitudes=(u.mag, 1),
+            magnitude_zeropoint=(u.photon / (u.m**2 * u.s), 0),
         )
         directions = self.directions
         if (self.zenith is None) != (self.azimuth is None):
@@ -200,12 +206,16 @@ class SourceConfig:
             and not np.array_equal(self.directions.value, polar_directions.value)
         ):
             raise ValueError("Cartesian directions must agree with zenith and azimuth")
-        _positive(self, "wavelengths")
+        if self.magnitudes is not None and (
+            self.directions is None or self.magnitudes.size != len(self.directions)
+        ):
+            raise ValueError("Magnitude requires one value per source direction")
+        _positive(self, "wavelengths", "magnitude_zeropoint")
         _nonnegative(self, "height")
 
     @classmethod
     def from_ini(cls, parser: ConfigParser, section: str) -> "SourceConfig | None":
-        """Decode one source section and preserve its original polar coordinates."""
+        """Read source geometry and optional `[sources_LO]` photometry from an INI."""
         return _read_sources(parser, section)
 
 
@@ -517,19 +527,29 @@ class Configuration:
         to determine pixel pitch. Atmospheric and beacon inputs retain their
         supplied geometry. Set `load_pupil=False` when the caller supplies
         the pupil separately or only needs INI metadata. Complete the NGS
-        data with with_updates().
+        data with with_updates(). For the INI observation, supply either
+        `[sources_LO] Magnitude` or `[sensor_LO] NumberPhotons`.
         """
         telescope_config = TelescopeConfig.from_ini(ini_parser)
+        low_order_sources = SourceConfig.from_ini(ini_parser, "sources_LO")
+        low_order_detector = DetectorConfig.low_order_from_ini(ini_parser)
+        if (
+            low_order_sources is not None
+            and low_order_sources.magnitudes is not None
+            and low_order_detector is not None
+            and low_order_detector.photons_per_frame is not None
+        ):
+            raise ValueError("Specify either [sources_LO] Magnitude or [sensor_LO] NumberPhotons")
         return cls(
             telescope=telescope_config,
             atmosphere=AtmosphereConfig.from_ini(ini_parser),
             high_order_sources=SourceConfig.from_ini(ini_parser, "sources_HO"),
-            low_order_sources=SourceConfig.from_ini(ini_parser, "sources_LO"),
+            low_order_sources=low_order_sources,
             science_sources=SourceConfig.from_ini(ini_parser, "sources_science"),
             fitting=_read_fitting(ini_parser),
             mirrors=_read_mirrors(ini_parser),
             high_order_lenslets=_read_lenslets(ini_parser, telescope_config),
-            low_order_detector=DetectorConfig.low_order_from_ini(ini_parser),
+            low_order_detector=low_order_detector,
             science_detector=DetectorConfig.science_from_ini(ini_parser),
             high_order_loop=LoopConfig.from_ini(ini_parser, stage="HO"),
             low_order_loop=LoopConfig.from_ini(ini_parser, stage="LO"),
@@ -788,12 +808,20 @@ def _read_atmosphere(ini):
 
 def _read_sources(ini, section):
     radius, angle = _polar_directions(ini, section, "Zenith", "Azimuth")
+    magnitudes = magnitude_zeropoint = None
+    if section == "sources_LO":
+        magnitudes = _vector(ini, section, "Magnitude", u.mag)
+        magnitude_zeropoint = _scalar(
+            ini, section, "MagnitudeZeropoint", u.photon / (u.m**2 * u.s)
+        )
     return _present(
         SourceConfig,
         zenith=radius,
         azimuth=angle,
         wavelengths=_vector(ini, section, "Wavelength", u.m),
         height=_scalar(ini, section, "Height", u.m),
+        magnitudes=magnitudes,
+        magnitude_zeropoint=magnitude_zeropoint,
     )
 
 

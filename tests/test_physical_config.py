@@ -364,6 +364,31 @@ def test_partial_inputs_and_derived_pitch():
     assert config.science_detector is None
 
 
+def test_low_order_source_photometry():
+    config = Configuration.from_ini(parse_ini(
+        "[sources_LO]\nZenith = [10, 20]\nAzimuth = [90, 180]\n"
+        "Magnitude = [-1, 15]\nMagnitudeZeropoint = 2e10\n"
+        "[sensor_LO]\nNumberLenslets = [1, 1]\n"
+    ))
+    np.testing.assert_array_equal(config.low_order_sources.magnitudes.to_value(u.mag), [-1, 15])
+    assert config.low_order_sources.magnitude_zeropoint == 2e10 * u.photon / (u.m**2 * u.s)
+    assert config.low_order_detector.photons_per_frame is None
+
+
+@pytest.mark.parametrize(("extra_fields", "message"), [
+    ("Magnitude = [15]\n", "one value per source direction"),
+    ("MagnitudeZeropoint = 0\n", "magnitude_zeropoint must be positive"),
+    (
+        "Magnitude = [14, 15]\n[sensor_LO]\nNumberPhotons = [80, 100]\n",
+        "Specify either .*Magnitude or .*NumberPhotons",
+    ),
+])
+def test_invalid_low_order_source_photometry(extra_fields, message):
+    parser = parse_ini("[sources_LO]\nZenith = [10, 20]\nAzimuth = [90, 180]\n" + extra_fields)
+    with pytest.raises(ValueError, match=message):
+        Configuration.from_ini(parser)
+
+
 def test_metadata_load_keeps_polar_coordinates_and_leaves_pupil_to_caller(tmp_path):
     path = tmp_path / "system.ini"
     path.write_text(

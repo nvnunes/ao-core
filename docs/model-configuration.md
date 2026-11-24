@@ -60,6 +60,11 @@ determine the inputs and defaults required by their model.
   in arcseconds. INI azimuth increases from positive x toward positive y.
   Source records also retain the supplied zenith offsets and azimuths.
   Callers apply any projection their calculations require.
+- `[sources_LO] Magnitude` supplies one magnitude per guide star in the same
+  order as `Zenith` and `Azimuth`. `MagnitudeZeropoint` is an optional positive
+  scalar in photons per square metre per second before the aperture.
+  To specify detected photons per frame directly, use `[sensor_LO] NumberPhotons`
+  in place of `Magnitude`. The reader leaves conversion to the caller.
 - `[sensor_HO] GridOffsets` uses lenslet-pitch units in the INI. The reader
   returns physical `[x, y]` offsets in metres using `SizeLenslets` or the
   telescope diameter divided by `NumberLenslets`. Add the offsets to the

@@ -439,6 +439,11 @@ class Pupil(_PhysicalRecord):
         object.__setattr__(self, "static_opd", opd)
 
     @property
+    def collecting_area(self) -> u.Quantity:
+        """Integrate the pupil intensity transmission over its physical area."""
+        return np.sum(self.amplitude**2) * self.pitch**2
+
+    @property
     def span(self) -> u.Quantity:
         """Distance between the first and last sample centers along a side."""
         return (self.amplitude.shape[0] - 1) * self.pitch

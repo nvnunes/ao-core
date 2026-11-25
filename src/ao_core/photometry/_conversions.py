@@ -26,11 +26,11 @@ class WFSPhotometryConfig:
     """Explicit calibration for WFS-scaled NGS photon conversions.
 
     Attributes:
-        telescope_diameter: Positive scalar diameter, convertible to metres.
-        n_channels: Positive real scalar divisor of the telescope diameter;
-            the nominal subaperture area is
-            ``(telescope_diameter / n_channels)**2``. Quantities, strings,
-            and booleans are invalid.
+        collecting_area: Positive scalar area of the full aperture under the
+            caller's WFS convention, convertible to square metres.
+        n_channels: Positive real number of WFS channels across the aperture.
+            The nominal area per channel is ``collecting_area / n_channels**2``.
+            Quantities, strings, and booleans are invalid.
         frame_rate: Positive scalar frame rate, convertible to hertz.
         zeropoint: Positive scalar zero-magnitude photon flux before area
             scaling, convertible to ``photon / (m2 s)``. Instrument throughput
@@ -43,14 +43,14 @@ class WFSPhotometryConfig:
             is non-finite, non-scalar, or non-positive.
     """
 
-    telescope_diameter: u.Quantity
+    collecting_area: u.Quantity
     n_channels: float
     frame_rate: u.Quantity
     zeropoint: u.Quantity
 
     def __post_init__(self) -> None:
         """Reject invalid calibration at the public object boundary."""
-        positive_scalar_quantity(self.telescope_diameter, u.m, label="telescope_diameter")
+        positive_scalar_quantity(self.collecting_area, u.m**2, label="collecting_area")
         positive_scalar(self.n_channels, label="n_channels")
         positive_scalar_quantity(self.frame_rate, u.Hz, label="frame_rate")
         positive_scalar_quantity(self.zeropoint, _PHOTON_FLUX_UNIT, label="zeropoint")
@@ -112,6 +112,12 @@ def photon_flux_to_magnitudes(
     return np.asarray(magnitudes, dtype=float) * u.mag
 
 
+def _area_per_channel(photometry: WFSPhotometryConfig) -> float:
+    area = positive_scalar_quantity(photometry.collecting_area, u.m**2, label="collecting_area")
+    n_channels = positive_scalar(photometry.n_channels, label="n_channels")
+    return area / n_channels**2
+
+
 def photon_flux_to_photons_per_frame(
     photon_flux: u.Quantity,
     photometry: WFSPhotometryConfig,
@@ -134,14 +140,10 @@ def photon_flux_to_photons_per_frame(
             or is negative; also raised if calibration values are invalid.
     """
     frame_rate = positive_scalar_quantity(photometry.frame_rate, u.Hz, label="frame_rate")
-    telescope_diameter = positive_scalar_quantity(
-        photometry.telescope_diameter, u.m, label="telescope_diameter"
-    )
-    n_channels = positive_scalar(photometry.n_channels, label="n_channels")
     flux_values = nonnegative_quantity_value(
         photon_flux, _PHOTON_FLUX_UNIT, label="photon_flux"
     )
-    photons_per_frame = flux_values / frame_rate * (telescope_diameter / n_channels) ** 2
+    photons_per_frame = flux_values / frame_rate * _area_per_channel(photometry)
     return photons_per_frame * u.photon
 
 
@@ -167,12 +169,8 @@ def photons_per_frame_to_photon_flux(
             or is negative; also raised if calibration values are invalid.
     """
     frame_rate = positive_scalar_quantity(photometry.frame_rate, u.Hz, label="frame_rate")
-    telescope_diameter = positive_scalar_quantity(
-        photometry.telescope_diameter, u.m, label="telescope_diameter"
-    )
-    n_channels = positive_scalar(photometry.n_channels, label="n_channels")
     photon_values = nonnegative_quantity_value(photons_per_frame, u.photon, label="photons_per_frame")
-    photon_flux = photon_values * frame_rate / (telescope_diameter / n_channels) ** 2
+    photon_flux = photon_values * frame_rate / _area_per_channel(photometry)
     return np.asarray(photon_flux, dtype=float) * _PHOTON_FLUX_UNIT
 
 

@@ -18,7 +18,7 @@ from ao_core.photometry import (
 )
 
 calibration = WFSPhotometryConfig(
-    telescope_diameter=8 * u.m,
+    collecting_area=64 * u.m**2,
     n_channels=16,
     frame_rate=500 * u.Hz,
     zeropoint=3e10 * u.photon / (u.m**2 * u.s),
@@ -38,17 +38,21 @@ conversions use `WFSPhotometryConfig`.
 
 | Field | Required value |
 | --- | --- |
-| `telescope_diameter` | Positive scalar Astropy quantity convertible to metres |
-| `n_channels` | Positive finite real numeric scalar giving the number of WFS channels across the diameter |
+| `collecting_area` | Positive scalar Astropy quantity for the full aperture area in the caller’s WFS convention, convertible to square metres |
+| `n_channels` | Positive finite real numeric scalar giving the number of WFS channels across the aperture |
 | `frame_rate` | Positive scalar Astropy quantity convertible to hertz |
 | `zeropoint` | Positive scalar zero-magnitude photon flux convertible to `photon / (m2 s)`. It may include instrument throughput. |
 
 Pre-aperture flux is the zeropoint multiplied by `10**(-0.4 * magnitude)`.
 Multiply that flux by the nominal subaperture area
-`(telescope_diameter / n_channels)**2` and divide by the frame rate to get
+`collecting_area / n_channels**2` and divide by the frame rate to get
 unrounded photons per frame. Multiply the per-frame counts by the frame
 rate to get the WFS-effective photon rate. The inverse functions reverse
 the corresponding conversion.
+
+For the TIPTOP convention, pass the squared telescope diameter as
+`collecting_area`. For a full-aperture sensor using a sampled pupil,
+pass `pupil.collecting_area` and set `n_channels` to one.
 
 ## Units and Shapes
 

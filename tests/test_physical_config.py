@@ -364,6 +364,15 @@ def test_partial_inputs_and_derived_pitch():
     assert config.science_detector is None
 
 
+def test_pupil_collecting_area_uses_physical_pitch_and_intensity():
+    amplitude = np.diag([1.0, 0.5, 1.0])
+    pupil = Pupil(amplitude=amplitude, pitch=0.2 * u.m)
+    padded = Pupil(amplitude=np.pad(amplitude, 2), pitch=pupil.pitch)
+
+    assert pupil.collecting_area.to_value(u.m**2) == pytest.approx(0.09)
+    assert padded.collecting_area == pupil.collecting_area
+
+
 def test_low_order_source_photometry():
     config = Configuration.from_ini(parse_ini(
         "[sources_LO]\nZenith = [10, 20]\nAzimuth = [90, 180]\n"

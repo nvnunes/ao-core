@@ -23,7 +23,7 @@ PHOTON_FLUX_UNIT = u.photon / (u.m**2 * u.s)
 @pytest.fixture
 def calibration() -> WFSPhotometryConfig:
     return WFSPhotometryConfig(
-        telescope_diameter=8 * u.m,
+        collecting_area=64 * u.m**2,
         n_channels=16,
         frame_rate=500 * u.Hz,
         zeropoint=3e10 * PHOTON_FLUX_UNIT,
@@ -82,7 +82,7 @@ def test_forward_inverse_round_trip_and_shapes(calibration: WFSPhotometryConfig)
 
 def test_equivalent_astropy_units(calibration: WFSPhotometryConfig) -> None:
     equivalent = WFSPhotometryConfig(
-        telescope_diameter=0.008 * u.km,
+        collecting_area=0.000064 * u.km**2,
         n_channels=16.0,
         frame_rate=0.5 * u.kHz,
         zeropoint=1.8e18 * (u.photon / (u.km**2 * u.min)),
@@ -104,8 +104,8 @@ def test_inverse_zero_floor(calibration: WFSPhotometryConfig) -> None:
 @pytest.mark.parametrize(
     ("replacement", "message"),
     [
-        ({"telescope_diameter": np.nan * u.m}, "telescope_diameter must be finite"),
-        ({"telescope_diameter": 0 * u.m}, "telescope_diameter must be > 0"),
+        ({"collecting_area": np.nan * u.m**2}, "collecting_area must be finite"),
+        ({"collecting_area": 0 * u.m**2}, "collecting_area must be > 0"),
         ({"frame_rate": np.inf * u.Hz}, "frame_rate must be finite"),
         ({"frame_rate": -1 * u.Hz}, "frame_rate must be > 0"),
         ({"zeropoint": np.nan * PHOTON_FLUX_UNIT}, "zeropoint must be finite"),
@@ -159,7 +159,7 @@ def test_quantity_and_unit_contract(calibration: WFSPhotometryConfig) -> None:
 @pytest.mark.parametrize(
     ("replacement", "message"),
     [
-        ({"telescope_diameter": (8 + 1j) * u.m}, "telescope_diameter must be real"),
+        ({"collecting_area": (64 + 1j) * u.m**2}, "collecting_area must be real"),
         ({"frame_rate": (500 + 1j) * u.Hz}, "frame_rate must be real"),
         ({"zeropoint": (3e10 + 1j) * PHOTON_FLUX_UNIT}, "zeropoint must be real"),
     ],

@@ -322,14 +322,14 @@ construction paths use the defaults below for omitted values.
 
 ```ini
 [sampling_uncertainty_model]
-modal_pupil_samples = 64
-science_pupil_samples = 64
-sensing_pupil_samples = 96
-zernike_radial_order = 11
-sensing_radial_nodes = 40
-sensing_angular_nodes = 48
-science_min_radial_nodes = 80
-science_min_angular_nodes = 192
+ModalPupilSamples = 64
+SciencePupilSamples = 64
+SensingPupilSamples = 96
+ZernikeRadialOrder = 11
+SensingRadialNodes = 40
+SensingAngularNodes = 48
+ScienceMinRadialNodes = 80
+ScienceMinAngularNodes = 192
 ```
 
 Pupil sample counts are per side. The science node counts are lower
@@ -345,7 +345,7 @@ the native frame cadence.
 An `UncertaintyPrediction` retains point and exposure order. Each
 `UncertaintyMetricPrediction.mean` gives one reference mean per field point.
 The model evaluates it at zero lag on the configured baseline spatial Fourier
-grid using `science_min_radial_nodes` and `science_min_angular_nodes`. Variance
+grid using `ScienceMinRadialNodes` and `ScienceMinAngularNodes`. Variance
 and sampling uncertainty coefficient have `(exposure, point)` axes. For each
 duration `T`, the coefficient is `sqrt(T * variance) / mean` in square-root
 seconds. Divide by `sqrt(T)` for the relative standard deviation of one

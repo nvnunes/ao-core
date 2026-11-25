@@ -702,13 +702,13 @@ LoopDelaySteps_HO = {ho.delay_frames}
 LoopDelaySteps_LO = {lo.delay_frames}
 
 [sampling_uncertainty_model]
-modal_pupil_samples = 48
-science_pupil_samples = 32
-sensing_pupil_samples = 92
-zernike_radial_order = 5
-sensing_radial_nodes = 24
-sensing_angular_nodes = 36
-science_min_radial_nodes = 96
+ModalPupilSamples = 48
+SciencePupilSamples = 32
+SensingPupilSamples = 92
+ZernikeRadialOrder = 5
+SensingRadialNodes = 24
+SensingAngularNodes = 36
+ScienceMinRadialNodes = 96
 """,
         encoding="utf-8",
     )
@@ -798,16 +798,19 @@ def test_sampling_settings_missing_section_and_partial_override():
         Configuration.from_ini(parse_ini("[telescope]")).sampling_uncertainty_model
         == defaults
     )
-    parsed = parse_ini("[sampling_uncertainty_model]\nzernike_radial_order = 9")
+    parsed = parse_ini(
+        "[sampling_uncertainty_model]\nZernikeRadialOrder = 9\n"
+        "ScienceMinAngularNodes = 200"
+    )
     assert Configuration.from_ini(parsed).sampling_uncertainty_model == replace(
-        defaults, zernike_radial_order=9
+        defaults, zernike_radial_order=9, science_min_angular_nodes=200
     )
 
 
 @pytest.mark.parametrize(
-    "key", ["sensing_period_s", "spectral_interval_s", "science_angular_offset"]
+    "key", ["SensingPeriod", "SpectralInterval", "ScienceAngularOffset", "modal_pupil_samples"]
 )
-def test_sampling_ini_rejects_internal_grid_settings(key):
+def test_sampling_ini_rejects_unknown_keys(key):
     from ao_core.io.ini import parse_ini
     from ao_core.models.config import Configuration
 

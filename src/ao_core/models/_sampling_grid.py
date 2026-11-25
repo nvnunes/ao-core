@@ -56,18 +56,27 @@ class SamplingSettings:
         if not ini_parser.has_section("sampling_uncertainty_model"):
             return cls()
         section = ini_parser["sampling_uncertainty_model"]
-        names = {field.name for field in fields(cls)}
-        unknown = set(section) - names - ini_parser.defaults().keys()
+        fields_by_key = {
+            "ModalPupilSamples": "modal_pupil_samples",
+            "SciencePupilSamples": "science_pupil_samples",
+            "SensingPupilSamples": "sensing_pupil_samples",
+            "ZernikeRadialOrder": "zernike_radial_order",
+            "SensingRadialNodes": "sensing_radial_nodes",
+            "SensingAngularNodes": "sensing_angular_nodes",
+            "ScienceMinRadialNodes": "science_min_radial_nodes",
+            "ScienceMinAngularNodes": "science_min_angular_nodes",
+        }
+        unknown = section.keys() - fields_by_key.keys() - ini_parser.defaults().keys()
         if unknown:
             keys = ", ".join(sorted(unknown))
             raise ValueError(f"Unknown [sampling_uncertainty_model] keys: {keys}")
         values = {}
-        for name in sorted(names.intersection(section)):
+        for key in sorted(fields_by_key.keys() & section.keys()):
             try:
-                values[name] = section.getint(name)
+                values[fields_by_key[key]] = section.getint(key)
             except ValueError as exc:
                 raise ValueError(
-                    f"sampling_uncertainty_model.{name} must be an integer"
+                    f"sampling_uncertainty_model.{key} must be an integer"
                 ) from exc
         return cls(**values)
 

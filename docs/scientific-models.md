@@ -303,10 +303,17 @@ one from a supplied EE/FWHM convention, use
 preparation across points, wavelengths and exposures. Fast contracts the
 modal covariance through finite Gaussian order. Balanced keeps all orders
 of the modal covariance. Full uses the restored pupil covariance for all
-orders. All three use the restored mean PSF and measure EE100 in a 100 mas square
-centered at the nominal source. The sampling calculation uses four laser
-beacons. Fast optionally accepts `FastSettings(remove_science_tilt=True)`
-as `model_settings`.
+orders. The restored mean PSF is the default. All three measure EE100 in a
+100 mas square centered at the nominal source. The sampling calculation uses
+four laser beacons. Fast optionally accepts
+`FastSettings(remove_science_tilt=True)` as `model_settings`.
+
+Set `FastSettings(mean_psf_provider=provider)` to supply a different mean for
+Fast. The provider takes the science wavelength and an angular x/y position as
+quantities. It returns a `MeanPsf` containing a geometrically centered image,
+normalized to the full-plane flux, and its angular pixel scale. Supply the
+same mean for all exposures in the case. Fast uses that image for the metric
+values, image gradients, and pure quadratic tilt response.
 
 CPU uses float64. The `metal` installation extra supplies PyTorch for
 `device="mps"`, which uses float32 for Metal contractions. `dtype` can

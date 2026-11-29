@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from copy import copy
 from dataclasses import dataclass, replace
 from functools import partial
@@ -23,11 +23,13 @@ from ._metric_covariance import (
     metric_lag_indices,
     predict_metric_lags,
 )
+from ._reference_psf import MeanPsf
 from ._sampling_grid import SamplingSettings
 from ._units import _PhysicalRecord, _quantity, validate_float_dtype
 from .atmosphere import project_atmosphere
 from .config import Configuration
 from .control import integrator_noise_lags
+from .metrics import metric_covariance
 from .pupil import ARCSEC, make_pupil, optical_pupil
 from .residual import FieldCovariance
 from .sensing import (
@@ -39,6 +41,7 @@ from .sensing import (
 
 __all__ = [
     "FastSettings",
+    "MeanPsf",
     "SamplingSettings",
     "SamplingUncertaintyModel",
     "UncertaintyDiagnostics",
@@ -68,15 +71,27 @@ class FastSettings(UncertaintyModelSettings):
     """Optional Fast settings.
 
     Attributes:
-        remove_science_tilt: Remove science tilt from the mean PSF and its
-            fluctuations.
+        remove_science_tilt: Remove science tilt from the restored mean PSF
+            and its fluctuations.
+        mean_psf_provider: Optional callable taking the science wavelength and
+            angular x/y position as quantities and returning a MeanPsf. It
+            must give the same mean for all exposure durations of the case.
+            Fast uses this mean for the metric values, image gradients, and
+            pure quadratic tilt response. The atmospheric phase covariance
+            and the other phase responses retain Fast's usual calculation.
     """
 
     remove_science_tilt: bool = False
+    mean_psf_provider: Callable[[u.Quantity, u.Quantity], MeanPsf] | None = None
 
     def __post_init__(self):
         if not isinstance(self.remove_science_tilt, bool):
             raise TypeError("remove_science_tilt must be a boolean")
+        if self.mean_psf_provider is not None:
+            if not callable(self.mean_psf_provider):
+                raise TypeError("mean_psf_provider must be callable")
+            if self.remove_science_tilt:
+                raise ValueError("remove_science_tilt requires Fast's restored mean PSF")
 
 
 @dataclass(frozen=True, kw_only=True, eq=False)
@@ -89,8 +104,8 @@ class UncertaintyRequest(_PhysicalRecord):
 
     Fast uses finite-order covariance, Balanced retains all orders of the
     modal phase, and Full includes covariance of the restored pupil phase.
-    All three use automatic numerical grids, the restored mean PSF, and
-    source-centered EE100.
+    All three use automatic numerical grids and source-centered EE100.
+    Fast can use a supplied mean PSF through FastSettings.
 
     Attributes:
         config: Shared AO system, resolved pupil, NGSs and sampling settings.
@@ -625,7 +640,9 @@ class SamplingUncertaintyModel:
         for index, request in enumerate(requests):
             if not isinstance(request, UncertaintyRequest):
                 raise TypeError("request must be an UncertaintyRequest")
-            configurations[request.config, _noise_key(request)].append(index)
+            configurations[
+                request.config, _noise_key(request), id(_mean_psf_provider(request))
+            ].append(index)
         for indices in configurations.values():
             group = [requests[index] for index in indices]
             predictions = self._predict_standard(group, diagnostics=diagnostics)
@@ -659,6 +676,27 @@ class SamplingUncertaintyModel:
         self, requests, science_grid, *, diagnostics, spectral_interval=None
     ):
         """Evaluate one physical configuration on the caller's exposure grids."""
+        result_requests = requests
+        provider = _mean_psf_provider(requests[0])
+        if any(_mean_psf_provider(request) is not provider for request in requests):
+            raise ValueError("A prediction group must share a mean PSF provider")
+        if provider is not None:
+            # Use one supplied image per band and point across all exposure grids.
+            images = {}
+
+            def mean_psf(wavelength, position):
+                key = float(wavelength.to_value(u.m)), tuple(position.to_value(u.arcsec))
+                if key not in images:
+                    images[key] = provider(wavelength, position)
+                return images[key]
+
+            requests = [
+                replace(
+                    request,
+                    model_settings=replace(request.model_settings, mean_psf_provider=mean_psf),
+                )
+                for request in requests
+            ]
         all_fast = all(request.model_type == "fast" for request in requests)
         dense_long_grids = {
             (_science_band(request), science_grid(exposure))
@@ -737,7 +775,7 @@ class SamplingUncertaintyModel:
         reference = self._reference_means(requests)
         return [
             self._result(request, reference[_science_band(request)], *buffer)
-            for request, buffer in zip(requests, buffers, strict=True)
+            for request, buffer in zip(result_requests, buffers, strict=True)
         ]
 
     def _reference_means(self, requests):
@@ -788,8 +826,6 @@ class SamplingUncertaintyModel:
                 frame_counts[model].append(len(prepared.windows[duration]))
             indices = metric_lag_indices(frame_counts)
             structure, modal_zero_lag = optics.restore_phase(xy)
-            means, kernels, coherence = optics.metric_response(structure)
-
             terms = None
             if any(lags[-1] > 0 for lags in indices.values()):
                 terms = optics.science.context.direction_terms(np.asarray(xy) * ARCSEC)
@@ -813,15 +849,20 @@ class SamplingUncertaintyModel:
                 if "full" in indices
                 else None
             )
-            lags = predict_metric_lags(
-                indices,
-                modal_lags,
-                pupil_lags,
-                optics.pupil.basis,
-                kernels,
-                coherence,
-                device=covariance_device,
-            )
+            if optics.mean_psf_provider is None:
+                means, kernels, coherence = optics.metric_response(structure)
+                lags = predict_metric_lags(
+                    indices,
+                    modal_lags,
+                    pupil_lags,
+                    optics.pupil.basis,
+                    kernels,
+                    coherence,
+                    device=covariance_device,
+                )
+            else:
+                means, *response = optics.fast_phase_response(structure, modal_lags[0], xy)
+                lags = {"fast": (indices["fast"], metric_covariance(modal_lags, *response))}
             yield band, xy, means, lags
 
     @staticmethod
@@ -891,7 +932,10 @@ class SamplingUncertaintyModel:
         projected, sensing = self._prepare_detector(request, device)
         wavelength = float(request.wavelength.value)
         sensing_key = self._sensing_key
-        key = (sensing_key, grid, windows, compact, spectral_interval)
+        key = (
+            sensing_key, grid, windows, compact, spectral_interval,
+            id(_mean_psf_provider(request)),
+        )
         if key != self._grid_key:
             self._prepared = self._grid_key = None
             if device == "mps":
@@ -924,6 +968,7 @@ class SamplingUncertaintyModel:
         return CompactScienceOptics(
             prepared,
             remove_science_tilt=_remove_science_tilt(request.model_settings),
+            mean_psf_provider=_mean_psf_provider(request),
         )
 
     @staticmethod
@@ -1011,6 +1056,11 @@ def _noise_key(request):
 
 def _remove_science_tilt(settings):
     return isinstance(settings, FastSettings) and settings.remove_science_tilt
+
+
+def _mean_psf_provider(request):
+    settings = request.model_settings
+    return settings.mean_psf_provider if isinstance(settings, FastSettings) else None
 
 
 def _science_band(request):

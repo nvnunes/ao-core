@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from ._tensor_batch import TENSOR_UPLOAD_BLOCK_BYTES, TensorBatch
-from .metrics import phase_responses
 from .pupil import ARCSEC
 
 if TYPE_CHECKING:
@@ -157,18 +156,9 @@ class MPSFastBatch:
                 optics = optics_by_key[key]
                 phase_scale = self.wavelength_m / key[0]
                 scaled = structure if phase_scale == 1.0 else structure * phase_scale**2
-                means, kernels, coherence = optics.metric_response(
-                    scaled, lag_grid=True
+                responses[key].append(
+                    optics.fast_phase_response(scaled, modal, positions[i])
                 )
-                first, second, tails = phase_responses(
-                    optics.pupil.basis,
-                    modal,
-                    kernels,
-                    coherence,
-                    tail_order=6,
-                    lag_indices=optics.flat_lag.reshape(coherence.shape),
-                )
-                responses[key].append((means, first, second, tails))
                 indices_by_optics[key].append(i)
 
         contractions = []

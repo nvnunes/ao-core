@@ -124,3 +124,39 @@ def test_fractional_detector_boundaries_integrate_constant_and_signed_images(cro
     np.testing.assert_allclose(
         response.bin(signed), spot.derivative_flux(signed).value[0], atol=1e-10
     )
+
+
+def test_quadratic_tilt_uses_curvature_of_the_supplied_mean():
+    from types import SimpleNamespace
+
+    from scipy.ndimage import fourier_shift
+
+    from ao_core.models._reference_psf import mean_psf_tilt_hessian
+    from ao_core.models.pupil import ARCSEC
+    from ao_core.models.uncertainty import MeanPsf
+
+    axis = np.arange(31) - 15
+    xx, yy = np.meshgrid(axis, axis)
+    image = np.exp(-(xx**2 + yy**2) / 18)
+    reference = MeanPsf(image=image / image.sum(), pixel_scale=10 * u.mas / u.pix)
+    positions = np.array([[-1, 0], [1, 0], [0, -1], [0, 1]])
+    pupil = SimpleNamespace(coordinates=positions, basis=positions.T)
+    responses = np.zeros((1, *image.shape))
+    responses[0, 15, 15] = 1
+    wavelength = 2.2e-6
+    actual = mean_psf_tilt_hessian(reference, responses, pupil, wavelength)[0]
+
+    step = 1e-3
+    padded = np.pad(reference.image, 15)
+    spectrum = np.fft.fft2(padded)
+    shift = step * wavelength / (2 * np.pi * ARCSEC / 1000 * 10)
+
+    def peak(x, y):
+        return np.fft.ifft2(fourier_shift(spectrum, (y, x))).real[30, 30]
+
+    diagonal = (peak(shift, 0) + peak(-shift, 0) - 2 * peak(0, 0)) / step**2
+    cross = (peak(shift, shift) - peak(shift, -shift)
+             - peak(-shift, shift) + peak(-shift, -shift)) / (4 * step**2)
+    np.testing.assert_allclose(
+        actual, [[diagonal, cross], [cross, diagonal]], atol=2e-10, rtol=2e-6
+    )

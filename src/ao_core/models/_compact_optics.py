@@ -14,9 +14,11 @@ from ._all_order import restored_covariance
 from ._exposure import atmospheric_lags
 from ._image_response import ContourOutsideCrop, contour_fwhm
 from ._lag_transfer import CubicLagTransfer
+from ._reference_psf import MeanPsf, mean_psf_metrics, mean_psf_tilt_hessian
 from ._restored_pupil import FullScienceMean
 from ._temporal_pupil import atmospheric_offset_covariance, full_pupil_lags
 from .atmosphere import VK_COEFFICIENT, von_karman_correlation
+from .metrics import phase_responses
 from .optics import (
     _coherence_from_variance_buffer,
     _pupil_autocorrelation,
@@ -163,8 +165,10 @@ class CompactScienceOptics:
         remove_science_tilt=False,
         atmosphere_at_frame=None,
         detector_side=None,
+        mean_psf_provider=None,
     ):
         self.predictor = predictor
+        self.mean_psf_provider = mean_psf_provider
         self._atmosphere_at_frame = atmosphere_at_frame
         self._detector_side = detector_side
         self.pixel = predictor.metadata["pixel_scale_mas"]
@@ -351,13 +355,16 @@ class CompactScienceOptics:
         width_kernel = transform.kernel(gradient, y, x) / norm
         return means, (sr_kernel, ee_kernel, width_kernel)
 
-    def metric_response(self, structure, *, means_only=False, lag_grid=False):
-        """Build the metric kernels from the restored structure on the compact pupil."""
+    def _coherence(self, structure):
         if self.tilt is not None:
             structure = _without_science_tilt(structure, self.tilt)
-        coherence = self.static_pairs * _coherence_from_variance_buffer(
+        return self.static_pairs * _coherence_from_variance_buffer(
             structure - self.high_pairs
         )
+
+    def metric_response(self, structure, *, means_only=False, lag_grid=False):
+        """Build the metric kernels from the restored structure on the compact pupil."""
+        coherence = self._coherence(structure)
         coarse = _sum_pairs_by_lag(coherence, self.flat_lag, self.coarse_lags**2)
         mean_otf = self.transfer.mean(
             coarse.reshape(self.coarse_lags, self.coarse_lags)
@@ -371,8 +378,43 @@ class CompactScienceOptics:
         kernels = responses.reshape(len(responses), -1).take(self.flat_lag, axis=1)
         return means, kernels.reshape(len(responses), *coherence.shape), coherence
 
+    def _provided_mean(self, position):
+        reference = self.mean_psf_provider(
+            self.predictor.metadata["wavelength_m"] * u.m, np.asarray(position) * u.arcsec
+        )
+        if not isinstance(reference, MeanPsf):
+            raise TypeError("mean_psf_provider must return a MeanPsf")
+        scale = reference.pixel_scale.value / self.pixel
+        diffraction_peak = self.diffraction_norm * scale**2 / (self.size**2 * self.flux)
+        means, gradients = mean_psf_metrics(reference, diffraction_peak)
+        return reference, means, gradients, scale
+
+    def fast_phase_response(self, structure, modal, position):
+        """Build Fast's image and phase responses using its selected mean PSF."""
+        if self.mean_psf_provider is None:
+            means, kernels, coherence = self.metric_response(structure, lag_grid=True)
+        else:
+            reference, means, gradients, scale = self._provided_mean(position)
+            coherence = self._coherence(structure)
+            centre = np.arange(len(reference.image)) - (len(reference.image) - 1) / 2
+            wave = np.exp(-1j * centre[:, None] * self.frequency * scale)
+            norm = scale**2 / (self.size**2 * self.flux)
+            native = np.array([(wave.T @ gradient @ wave) * norm for gradient in gradients])
+            kernels = self.transfer.responses(native)
+        first, second, tails = phase_responses(
+            self.pupil.basis, modal, kernels, coherence, tail_order=6,
+            lag_indices=self.flat_lag.reshape(coherence.shape),
+        )
+        if self.mean_psf_provider is not None:
+            second[:, :2, :2] = mean_psf_tilt_hessian(
+                reference, gradients, self.pupil, self.predictor.metadata["wavelength_m"]
+            )
+        return means, first, second, tails
+
     def mean_metrics(self, position):
         """Evaluate the metric means without building temporal covariance."""
+        if self.mean_psf_provider is not None:
+            return self._provided_mean(position)[1]
         (structure,), _ = self.science.tiled_phase_structures([position])
         return self.metric_response(structure, means_only=True)[0]
 

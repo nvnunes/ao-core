@@ -46,6 +46,11 @@ def fast_metric_covariance(
         tail_order=6,
         lag_indices=lag_indices,
     )
+    return _contract_fast_response(modal_lags, first, second, (projection, higher_orders), phase_scale)
+
+
+def _contract_fast_response(modal_lags, first, second, tails, phase_scale):
+    projection, higher_orders = tails
     if phase_scale != 1.0:
         # The shared modal covariance is at the reference band wavelength.
         first *= phase_scale
@@ -194,17 +199,10 @@ class CPUCompactFastBatch:
                     science_optics = optics[key]
                     scale = self.wavelength_m / key[0]
                     band_structure = structure if scale == 1.0 else structure * scale**2
-                    means, kernels, coherence = science_optics.metric_response(
-                        band_structure, lag_grid=True
+                    means, *response = science_optics.fast_phase_response(
+                        band_structure, lags[0], xy
                     )
-                    covariance = fast_metric_covariance(
-                        science_optics.pupil.basis,
-                        lags,
-                        kernels,
-                        coherence,
-                        phase_scale=scale,
-                        lag_indices=science_optics.flat_lag.reshape(coherence.shape),
-                    )
+                    covariance = _contract_fast_response(lags, *response, scale)
                     results.append((key, xy, means, (np.arange(len(lags)), covariance)))
                 del lags
             yield results, (perf_counter() - started) / len(positions), len(positions)

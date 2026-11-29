@@ -833,3 +833,53 @@ def test_sampling_request_requires_valid_ngs_covariance(public_sampling_request)
         ).ngs_noise_covariance
         is None
     )
+
+
+def test_supplied_mean_providers_use_their_own_reference(public_sampling_request):
+    from dataclasses import replace
+
+    from ao_core.models.uncertainty import (
+        FastSettings,
+        MeanPsf,
+        SamplingUncertaintyModel,
+    )
+
+    request = replace(
+        public_sampling_request,
+        positions=public_sampling_request.positions[:1],
+        exposures=public_sampling_request.exposures[:1],
+    )
+    coordinates = np.arange(31) - 15
+
+    provider_calls = []
+
+    def settings(sigma):
+        image = np.exp(-(coordinates[:, None] ** 2 + coordinates**2) / (2 * sigma**2))
+        reference = MeanPsf(image=image / image.sum(), pixel_scale=10 * u.mas / u.pix)
+
+        def mean_psf(wavelength, position):
+            provider_calls.append(sigma)
+            assert wavelength == request.wavelength
+            np.testing.assert_array_equal(position, request.positions[0])
+            return reference
+
+        return FastSettings(mean_psf_provider=mean_psf)
+
+    narrow = replace(request, model_settings=settings(2.0))
+    broad = replace(request, model_settings=settings(3.0))
+    model = SamplingUncertaintyModel()
+    predictions = list(model.predict_many((narrow, broad, narrow)))
+    assert provider_calls == [2.0, 3.0]
+    assert all(
+        prediction.request is supplied
+        for prediction, supplied in zip(predictions, (narrow, broad, narrow), strict=True)
+    )
+    fwhm = [prediction.metrics["fwhm_mas"] for prediction in predictions]
+    np.testing.assert_allclose(
+        [prediction.mean.to_value(u.mas)[0] for prediction in fwhm],
+        20 * np.sqrt(2 * np.log(2)) * np.array([2.0, 3.0, 2.0]),
+        rtol=0.003,
+    )
+    assert fwhm[0].variance.value[0, 0] > 0
+    assert fwhm[1].variance.value[0, 0] > 0
+    np.testing.assert_array_equal(fwhm[0].variance.value, fwhm[2].variance.value)

@@ -7,12 +7,20 @@ from scipy.fft import fft2, fftshift
 from scipy.signal import fftconvolve
 
 from ._displacement import covariance_matched_displacement_otfs
+from ._psf_blur import (
+    apply_finite_fov_otfs,
+    gaussian_covariance_tolerance,
+    image_plane_gaussian_otf,
+)
 from ._supplied_optics import SuppliedImageModalResponse
 
 __all__ = [
     "PupilPairGeometry",
     "SuppliedImageModalResponse",
+    "apply_finite_fov_otfs",
     "covariance_matched_displacement_otfs",
+    "gaussian_covariance_tolerance",
+    "image_plane_gaussian_otf",
 ]
 
 

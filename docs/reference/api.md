@@ -82,7 +82,7 @@ See the [PSF measurement reference](stats.md) for the `ao_core.stats` API.
         - state_matrix
         - tip_tilt_feedback
 
-::: ao_core.models.ho_psf
+::: ao_core.models.ho
     options:
       members:
         - CommandLayout
@@ -109,6 +109,25 @@ See the [PSF measurement reference](stats.md) for the `ao_core.stats` API.
         - SlopePrior
         - decode_ho_psf
 
+::: ao_core.models
+    options:
+      members:
+        - FullPsfModel
+
+::: ao_core.models.lo
+    options:
+      members:
+        - AtmosphericTiltCovarianceModel
+        - DualGaussianBlurModel
+        - GaussianBlurModel
+        - LoBlurModel
+        - LowOrderDistribution
+        - NgsSensingModel
+        - NumericalBlurModel
+        - NumericalLowOrderDistribution
+        - ResidualComaCovarianceModel
+        - prepare_pupil_modes
+
 ::: ao_core.models.exposure
     options:
       members:
@@ -125,7 +144,10 @@ See the [PSF measurement reference](stats.md) for the `ao_core.stats` API.
       members:
         - PupilPairGeometry
         - SuppliedImageModalResponse
+        - apply_finite_fov_otfs
         - covariance_matched_displacement_otfs
+        - gaussian_covariance_tolerance
+        - image_plane_gaussian_otf
 
 ::: ao_core.models.pupil
     options:

@@ -33,6 +33,16 @@ simulation orchestration. The sampling uncertainty model uses physical
 response and covariance propagation to predict measurement variability.
 Measured values from supplied PSFs come from `ao_core.stats`.
 
+`ao_core.models.ho` provides the analytical high-order PSF model.
+`ao_core.models.lo` provides analytical covariance and NGS sensing models
+and the closed-loop solve for Gaussian and numerical displacement
+distributions. Applications supply the physical inputs and evaluate the
+covariance blocks at the feedback strengths returned by the solve.
+`ao_core.models.FullPsfModel` applies the resulting distribution to a supplied
+HO PSF on its detector grid. Applications own source selection, caches,
+fitted products and their interpolation.
+[Scientific models](scientific-models.md#closed-loop-low-order-blur)
+
 The package root exposes `__version__`. The
 [API guide](api.md) and [Python reference](reference/api.md) describe
 supported interfaces.

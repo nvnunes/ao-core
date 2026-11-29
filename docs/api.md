@@ -16,4 +16,6 @@ The [model configuration guide](model-configuration.md) explains how to use
 `ao_core.models.config`.
 The [scientific models guide](scientific-models.md) describes shared model
 components and the [high-order PSF](scientific-models.md#high-order-psfs)
-and [sampling uncertainty](scientific-models.md#sampling-uncertainty) predictors.
+and [sampling uncertainty](scientific-models.md#sampling-uncertainty) predictors,
+plus the [low-order blur and full PSF](scientific-models.md#closed-loop-low-order-blur)
+interfaces.

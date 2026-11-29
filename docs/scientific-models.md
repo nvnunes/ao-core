@@ -172,6 +172,9 @@ Metal through pupil integration, with only the sampled rows copied for
 the CPU precision check. The CPU also handles spline preparation,
 reconstruction, float64 recomputation, and the final detector transform.
 
+Both `ao_core.models.ho` and `ao_core.models.ho_psf` expose the high-order
+model API. These imports return the same model and request classes.
+
 ### Assemble the High-Order Components
 
 Pass `components` to `HoPsfModel` to select the sensing, mirror,
@@ -183,7 +186,7 @@ For common-only correction, omit `science_stage` and configure one DM.
 ```python
 from dataclasses import replace
 
-from ao_core.models.ho_psf import (
+from ao_core.models.ho import (
     DelayedResidualControl,
     GaussianDm,
     HoPsfComponents,
@@ -242,7 +245,7 @@ static OPD. For a configuration with calibrated DM geometry, supply
 
 ```python
 from ao_core.models.config import load_ao_configuration
-from ao_core.models.ho_psf import HoPsfModel, HoPsfRequest, decode_ho_psf
+from ao_core.models.ho import HoPsfModel, HoPsfRequest, decode_ho_psf
 
 config = load_ao_configuration("system.ini", decode=decode_ho_psf)
 prediction = HoPsfModel().predict(HoPsfRequest(config=config))
@@ -366,3 +369,62 @@ with `(exposure, point)` axes. By default `diagnostics` is `None`.
 
 To average a supplied lag covariance over independent realizations, use
 `exposure_variance`.
+
+## Closed-Loop Low-Order Blur
+
+Use `GaussianBlurModel`, `DualGaussianBlurModel` or `NumericalBlurModel`
+from `ao_core.models.lo`. All three use the same tip–tilt reconstructor,
+feedback and residual covariance calculation. Single Gaussian uses the total
+covariance. Dual Gaussian takes the component weights and noise scales.
+Numerical Noise takes a sampler for the per-star centroid errors and a
+retained frame count.
+
+Call `solve_control()` with the controller, sensing gains and reconstructor
+covariance record. For one NGS, supply `reconstructor_covariances=None`.
+Use the returned scalar feedback strengths to obtain the six covariance
+blocks from the selected source. AO Core provides
+`AtmosphericTiltCovarianceModel` and `ResidualComaCovarianceModel` for direct
+calculation, and `NgsSensingModel` for the response to supplied spot images.
+Applications can also supply covariance blocks and sensing responses from
+fitted products.
+
+The caller's `evaluate_covariance_blocks()` supplies a
+`LoBlurModel.CovarianceBlocks` record at the solved strengths.
+
+```python
+from ao_core.models.lo import GaussianBlurModel
+
+blur_model = GaussianBlurModel()
+control = blur_model.solve_control(
+    controller=controller,
+    reconstructor_covariances=reconstructor_covariances,
+    sensing_gains=sensing_gains,
+)
+blocks = evaluate_covariance_blocks(control.scalar_feedback.strengths)
+lo_blur = blur_model.compute_blur(
+    control=control,
+    covariance_blocks=blocks,
+    sensing_variances=sensing_variances,
+    coma_responses=coma_responses,
+)
+```
+
+The result contains the command terms, the residual covariance, and the
+angular displacement distribution.
+
+## Full PSF Composition
+
+Use `FullPsfModel.apply_blur()` to apply an angular displacement distribution
+to supplied high-order images. Pass the images in science, row, column order
+with their angular pixel scale. The result keeps the input grid and the flux
+that falls within its footprint.
+
+```python
+from ao_core.models import FullPsfModel
+
+psfs = FullPsfModel.apply_blur(
+    ho_psfs=science_ho_psfs,
+    pixel_scale=science_pixel_scale,
+    displacement_distribution=lo_blur.displacement_distribution,
+)
+```

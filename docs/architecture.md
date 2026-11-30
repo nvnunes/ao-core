@@ -34,6 +34,11 @@ response and covariance propagation to predict measurement variability.
 Measured values from supplied PSFs come from `ao_core.stats`.
 
 `ao_core.models.ho` provides the analytical high-order PSF model.
+`HoPsfModel` composes WFS and correction-stage responses with the atmospheric
+and chromatic phase calculations. It passes `phase_residual=None` to image
+formation for diffraction, and factored residual covariance for corrected
+predictions. The covariance includes the common–science command cross term
+when both stages are active.
 `ao_core.models.lo` provides analytical covariance and NGS sensing models
 and the closed-loop solve for Gaussian and numerical displacement
 distributions. Applications supply the physical inputs and evaluate the

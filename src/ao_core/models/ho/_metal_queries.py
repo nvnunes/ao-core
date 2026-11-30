@@ -5,9 +5,9 @@ from functools import lru_cache
 
 import numpy as np
 
-from ._ho_covariance import slope_fit_values, slope_kernels
-from ._ho_metal import require_mps
-from ._lag_transfer import cubic_stencil_weights
+from .._lag_transfer import cubic_stencil_weights
+from ._covariance import slope_fit_values, slope_kernels
+from ._metal import require_mps
 
 # Adapt the project-authored P3 finiteMpsQueries kernel to AO Core's [x, y]
 # covariance planes. Each thread queries one valid pupil/lenslet pair.

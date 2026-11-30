@@ -4,7 +4,7 @@ from functools import lru_cache
 
 import numpy as np
 
-from ._ho_optics import (
+from ._optics import (
     InvalidCovarianceOptics,
     ResidualCovariance,
     complete_coherence_lags,

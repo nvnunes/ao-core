@@ -6,12 +6,13 @@ import numpy as np
 from astropy import units as u
 from scipy import fft
 
-from ._ho_atmosphere import chromatic_power, science_azimuths
-from ._ho_common import chromatic_geometry, prepare_correction
-from ._ho_optics import NATIVE_OPTICAL_SIDE, OpticalPupil
-from ._ho_responses import tangent_directions
-from ._ho_tail import atmospheric_tail
-from ._ho_two_stage import TwoStageCovariance
+from ._atmosphere import AtmosphericPhaseModel, science_azimuths
+from ._chromatic import ChromaticPhaseModel
+from ._common import prepare_correction
+from ._model import HoPsfModel
+from ._optics import NATIVE_OPTICAL_SIDE, OpticalPupil
+from ._responses import tangent_directions
+from ._two_stage import TwoStageCovariance
 
 
 def input_band_budget(config):
@@ -25,8 +26,9 @@ def input_band_budget(config):
     angular_step = (config.science_detector.pixel_scale * u.pix).to_value(u.rad)
     period = wavelength / angular_step
     side = NATIVE_OPTICAL_SIDE
+    components = HoPsfModel()._correction_components(config)
     correction = prepare_correction(
-        config, period, wavelength, side, include_inactive_science=True
+        config, period, wavelength, side, components, include_inactive_science=True
     )
     grid, layers = correction.grid, correction.layers
     lenslets = correction.sensing._lenslets
@@ -72,11 +74,13 @@ def input_band_budget(config):
     low_layers = [replace(layer, power=layer.power * inside) for layer in layers]
     tilt = pupil.fit_modes(len(grid.fx))
     source = pupil.stationary_moments(sum(layer.power for layer in layers), tilt)
-    total_phase = phase_variance(source) + phase_variance(atmospheric_tail(grid, pupil))
+    total_phase = phase_variance(source) + phase_variance(
+        AtmosphericPhaseModel.tail(grid, pupil)
+    )
     low_phase = phase_variance(
         pupil.stationary_moments(sum(layer.power for layer in low_layers), tilt)
     )
-    zenith, difference, fraction = chromatic_geometry(config, wavelength)
+    chromatic_model = ChromaticPhaseModel(config, wavelength)
     sky_directions = config.science_sources.directions.to(u.rad)
     directions = tangent_directions(sky_directions.value)
     field_rows = correction.science_reconstructor._directional_matrices(
@@ -93,7 +97,7 @@ def input_band_budget(config):
             interaction,
             common_rows,
             temporal_covariance,
-            gain,
+            correction.residual_control,
             correction.common_control,
         )
         result = []
@@ -132,16 +136,7 @@ def input_band_budget(config):
     ):
         refraction, chromatism = [
             phase_variance(pupil.stationary_moments(power, auxiliary_modes))
-            for power in chromatic_power(
-                grid,
-                layers,
-                side,
-                cutoff,
-                difference,
-                fraction,
-                zenith,
-                azimuth,
-            )
+            for power in chromatic_model.power(grid, layers, side, cutoff, azimuth)
         ]
         record = {}
         for name, (total_command, total_cross), (low_command, low_cross) in zip(

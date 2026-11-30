@@ -6,29 +6,6 @@ from astropy import units as u
 from scipy.integrate import quad
 from scipy.linalg import cho_factor
 
-from ao_core.models._ho_atmosphere import (
-    PhaseGrid,
-    chromatic_power,
-    refraction_power,
-    refractivity,
-    science_azimuths,
-)
-from ao_core.models._ho_optics import (
-    InvalidCovarianceOptics,
-    OpticalPupil,
-    ResidualCovariance,
-    coherence_image,
-    phase_pairs_need_float64,
-    precision_probe_pairs,
-)
-from ao_core.models._ho_reconstruction import (
-    footprint_shift,
-    fourier_sum,
-    gaussian_slopes,
-    lenslet_gradient,
-    solve_commands,
-)
-from ao_core.models._ho_static import OriginalMapOptics
 from ao_core.models.config import (
     DeformableMirrorConfig,
     LensletConfig,
@@ -36,7 +13,28 @@ from ao_core.models.config import (
     SourceConfig,
     TelescopeConfig,
 )
-from ao_core.models.ho_psf import GaussianDm, ProjectedPolc, ShackHartmannSensing
+from ao_core.models.ho import GaussianDm, ProjectedPolcController, ShackHartmannWfs
+from ao_core.models.ho._atmosphere import (
+    PhaseGrid,
+    science_azimuths,
+)
+from ao_core.models.ho._chromatic import chromatic_power, refraction_power, refractivity
+from ao_core.models.ho._optics import (
+    InvalidCovarianceOptics,
+    OpticalPupil,
+    ResidualCovariance,
+    coherence_image,
+    phase_pairs_need_float64,
+    precision_probe_pairs,
+)
+from ao_core.models.ho._reconstruction import (
+    footprint_shift,
+    fourier_sum,
+    gaussian_slopes,
+    lenslet_gradient,
+    solve_commands,
+)
+from ao_core.models.ho._static import OriginalMapOptics
 
 
 @pytest.mark.parametrize(("count", "size"), [(12, 3), (11, 3), (19, 4)])
@@ -141,7 +139,7 @@ def test_projected_polc_matches_full_sensor_solve():
     expected = np.linalg.solve(
         np.eye(3) - temporal * mean @ mean.T @ feedback, temporal * measured @ slopes
     )
-    update, _ = ProjectedPolc().sensor_mean_response(
+    update, _ = ProjectedPolcController().sensor_mean_response(
         temporal,
         reduced_feedback=mean.T @ feedback @ mean,
         atmospheric_means=mean.T @ slopes,
@@ -355,7 +353,7 @@ def test_science_azimuths_preserve_polar_direction_at_field_centre():
 def test_nominal_dm_calibrates_actuators_on_the_illuminated_pupil():
     y, x = np.indices((32, 32)) - 16
     pupil = Pupil(amplitude=((x * x + y * y) <= 12**2).astype(float), pitch=0.125 * u.m)
-    sensing = ShackHartmannSensing().prepare(
+    sensing = ShackHartmannWfs().prepare(
         pupil=pupil,
         telescope=TelescopeConfig(diameter=4 * u.m),
         guides=SourceConfig(

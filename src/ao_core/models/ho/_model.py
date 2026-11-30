@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from functools import partial
 from numbers import Real
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 from astropy import units as u
@@ -12,67 +13,59 @@ from scipy.ndimage import affine_transform
 
 from ao_core.stats import PsfMetadata
 
-from ..io.ini import IniSource, read_ini_array
-from ._ho_common import (
-    correction_components,
-    predict_common,
+if TYPE_CHECKING:
+    from torch import Tensor
+
+from ...io.ini import IniSource, read_ini_array
+from .._physical_config import _read_loop, _read_mirrors
+from .._units import _PhysicalRecord, _quantity
+from ..config import Configuration, LoopConfig
+from ._atmosphere import AtmosphericPhaseModel, science_azimuths
+from ._chromatic import ChromaticPhaseModel
+from ._common import (
+    _field_batches,
+    prepare_correction,
     prepare_dm,
     prepare_sensing,
 )
-from ._ho_components import (
-    DelayedResidualControl,
-    DelayedResidualResponse,
-    HoPsfComponents,
-    HoPsfStage,
-    MatrixReconstructor,
+from ._components import (
+    BaseController,
+    BaseReconstructor,
+    DelayedResidualController,
     PhaseFitReconstructor,
-    PreparedReconstructor,
-    ProjectedPolc,
-    Reconstructor,
-    SlopePrior,
+    ProjectedPolcController,
 )
-from ._ho_metal import require_mps
-from ._ho_optics import diffraction_image
-from ._ho_responses import (
+from ._covariance import command_moments, science_command
+from ._metal import MpsPupilOptics, require_mps
+from ._metal_queries import MpsScienceCommandQueries
+from ._optics import (
+    NATIVE_OPTICAL_SIDE,
+    InvalidCovarianceOptics,
+    OpticalPupil,
+    ResidualCovariance,
+    coherence_image,
+    diffraction_image,
+    image_from_signed_lags,
+    phase_pairs_need_float64,
+    precision_probe_pairs,
+)
+from ._reconstruction import covariance_kernel
+from ._responses import (
+    BaseDm,
+    BaseWfs,
     CommandLayout,
     GaussianDm,
-    LayerSlopeResponse,
     MirrorGeometry,
-    PreparedDm,
-    PreparedSensing,
-    ShackHartmannSensing,
-    SlopeLayout,
+    ShackHartmannWfs,
+    tangent_directions,
 )
-from ._ho_static import static_diffraction
-from ._physical_config import _read_loop, _read_mirrors
-from ._units import _PhysicalRecord, _quantity
-from .config import Configuration, LoopConfig
-
-__all__ = [
-    "CommandLayout",
-    "DelayedResidualControl",
-    "DelayedResidualResponse",
-    "GaussianDm",
-    "HoPsfComponents",
-    "HoPsfConfiguration",
-    "HoPsfModel",
-    "HoPsfPrediction",
-    "HoPsfRequest",
-    "HoPsfStage",
-    "LayerSlopeResponse",
-    "MatrixReconstructor",
-    "MirrorGeometry",
-    "PhaseFitReconstructor",
-    "PreparedDm",
-    "PreparedReconstructor",
-    "PreparedSensing",
-    "ProjectedPolc",
-    "Reconstructor",
-    "ShackHartmannSensing",
-    "SlopeLayout",
-    "SlopePrior",
-    "decode_ho_psf",
-]
+from ._static import (
+    OriginalMapOptics,
+    original_map_side,
+    resampled_field,
+    static_diffraction,
+)
+from ._two_stage import TwoStageCovariance
 
 
 @dataclass(frozen=True, kw_only=True, eq=False)
@@ -283,13 +276,67 @@ def _diffraction_image(amplitude, pupil_pitch, period, image_side, detector_orig
     ), full_flux
 
 
+@dataclass(frozen=True)
+class _PreparedOptics:
+    config: HoPsfConfiguration
+    period: float
+    image_side: int
+    phase: np.ndarray | None
+    pupil: OpticalPupil | None = None
+    field: np.ndarray | None = None
+    original_map: OriginalMapOptics | None = None
+    high_lags: tuple[np.ndarray, np.ndarray] | None = None
+    metal: MpsPupilOptics | None = None
+
+
+@dataclass(frozen=True)
+class _PhaseResidual:
+    """Factored covariance on one field point, including device-resident cross terms."""
+
+    source: tuple[np.ndarray, np.ndarray, np.ndarray]
+    basis: np.ndarray
+    command_covariance: np.ndarray
+    phase_command: np.ndarray | Tensor
+    dtype: np.dtype
+
+
 class HoPsfModel:
     """Predict high-order PSFs from a resolved optical configuration."""
+
+    @dataclass(frozen=True, kw_only=True)
+    class Stage:
+        """DM response, reconstruction and control for one HO correction stage."""
+
+        dm: BaseDm
+        reconstructor: BaseReconstructor
+        control: BaseController
+
+    @dataclass(frozen=True, kw_only=True)
+    class Components:
+        """WFS, common DM stage and optional science DM stage.
+
+        The common stage uses `ProjectedPolcController`. The science stage
+        uses `DelayedResidualController` on the common loop clock.
+        """
+
+        wfs: BaseWfs
+        common_stage: HoPsfModel.Stage
+        science_stage: HoPsfModel.Stage | None = None
+
+        def __post_init__(self):
+            if not isinstance(self.common_stage.control, ProjectedPolcController):
+                raise TypeError("The common stage requires a ProjectedPolcController")
+            if self.science_stage is not None and not isinstance(
+                self.science_stage.control, DelayedResidualController
+            ):
+                raise TypeError(
+                    "The science stage requires a DelayedResidualController"
+                )
 
     def __init__(
         self,
         *,
-        components: HoPsfComponents | None = None,
+        components: HoPsfModel.Components | None = None,
         backend: Literal["cpu", "mps"] = "cpu",
         precision: Literal["float64", "float32"] | None = None,
     ):
@@ -317,8 +364,8 @@ class HoPsfModel:
         cross moments and renders once in float64 on the CPU. A failed
         float64 check raises an error.
         """
-        if components is not None and not isinstance(components, HoPsfComponents):
-            raise TypeError("components must be HoPsfComponents")
+        if components is not None and not isinstance(components, self.Components):
+            raise TypeError("components must be HoPsfModel.Components")
         if backend not in ("cpu", "mps"):
             raise ValueError("HO PSF backend must be 'cpu' or 'mps'")
         if precision is None:
@@ -343,6 +390,34 @@ class HoPsfModel:
         """The resolved numerical precision policy."""
         return self._precision
 
+    def _correction_components(self, config):
+        mirrors = len(config.mirrors)
+        if mirrors not in (1, 2):
+            raise NotImplementedError(
+                "HO turbulence currently requires one common DM and accepts at most one science DM"
+            )
+        if self._components is not None:
+            if (self._components.science_stage is not None) != (mirrors == 2):
+                raise ValueError(
+                    "The science stage must match the configured science DM"
+                )
+            return self._components
+        return self.Components(
+            wfs=ShackHartmannWfs(),
+            common_stage=self.Stage(
+                dm=GaussianDm(),
+                reconstructor=PhaseFitReconstructor(),
+                control=ProjectedPolcController(),
+            ),
+            science_stage=self.Stage(
+                dm=GaussianDm(),
+                reconstructor=PhaseFitReconstructor(),
+                control=DelayedResidualController(),
+            )
+            if mirrors == 2
+            else None,
+        )
+
     def command_layout(
         self, request: HoPsfRequest, *, stage: Literal["common", "science"]
     ) -> CommandLayout:
@@ -361,7 +436,7 @@ class HoPsfModel:
             raise ValueError("HO command layout requires a resolved pupil")
         if config.telescope is None or config.telescope.diameter is None:
             raise ValueError("HO command layout requires a telescope diameter")
-        components = correction_components(config, self._components)
+        components = self._correction_components(config)
         selected = (
             components.common_stage if stage == "common" else components.science_stage
         )
@@ -440,28 +515,16 @@ class HoPsfModel:
             phase = np.zeros_like(opd)
             phase[illuminated] = 2 * np.pi * illuminated_opd / wavelength.to_value(u.m)
         if config.atmosphere is not None:
-            images, full_flux = predict_common(
+            images, full_flux = self._predict_corrected(
                 config,
                 period,
                 wavelength.to_value(u.m),
                 int(image_side),
                 phase,
-                components=self._components,
-                dtype=np.dtype(self.precision),
-                backend=self.backend,
-            )
-        elif phase is None:
-            images, full_flux = _diffraction_image(
-                config.pupil.amplitude,
-                config.pupil.pitch.to_value(u.m),
-                period,
-                int(image_side),
-                config.detector_origin,
             )
         else:
-            images, full_flux = static_diffraction(
-                config, phase, period, int(image_side)
-            )
+            prepared = _PreparedOptics(config, period, int(image_side), phase)
+            images, full_flux = self._form_psf(prepared, phase_residual=None)
         psfs = np.frombuffer(images.tobytes(), dtype=images.dtype).reshape(images.shape)
         if psfs.ndim == 2:
             psfs = np.broadcast_to(psfs, (len(sources.directions), *psfs.shape))
@@ -476,3 +539,324 @@ class HoPsfModel:
             ),
             full_flux=full_flux,
         )
+
+    def _predict_corrected(self, config, period, wavelength, image_side, phase):
+        """Fit the correction once, then evaluate the science field in bounded batches."""
+        dtype = np.dtype(self.precision)
+        backend = self.backend
+        components = self._correction_components(config)
+        # Keep the pupil quadrature fixed for detector crops of the native image.
+        original_map = (
+            phase is not None and config.static_opd_sampling == "original_map"
+        )
+        fft_side = (
+            NATIVE_OPTICAL_SIDE
+            if original_map
+            else max(NATIVE_OPTICAL_SIDE, image_side)
+        )
+        correction = prepare_correction(
+            config, period, wavelength, fft_side, components, dtype=dtype
+        )
+        grid, layers = correction.grid, correction.layers
+        lenslets = correction.sensing._lenslets
+        weights = correction.common_rows
+        temporal_covariance = correction.prior._temporal_covariance
+        interaction = correction.common_dm.slope_response(correction.sensing)
+        pupil = OpticalPupil(
+            config.pupil.amplitude,
+            config.pupil.pitch.to_value(u.m) * len(config.pupil.amplitude),
+            period,
+            fft_side,
+            config.tilt_removal,
+        )
+        basis = correction.common_dm._projected_phase(pupil)
+        tilt_modes = pupil.fit_modes(len(grid.fx))
+        auxiliary_modes = pupil.fit_modes(fft_side)
+        atmospheric = pupil.stationary_moments(
+            sum(layer.power for layer in layers), tilt_modes
+        )
+        completion = AtmosphericPhaseModel.tail(grid, pupil)
+        source = tuple(a + b for a, b in zip(atmospheric, completion, strict=True))
+        cutoff = 1 / (2 * config.mirrors[0].pitch.to_value(u.m))
+        optics = field = high_lags = None
+        if original_map:
+            pitch = config.pupil.pitch.to_value(u.m)
+            fine_side = original_map_side(
+                period, pitch, len(config.pupil.amplitude), image_side
+            )
+            optics = OriginalMapOptics(
+                pupil, config.pupil.amplitude, phase, pitch, fine_side
+            )
+            high = sum(layer.power for layer in layers) * (
+                np.hypot(grid.fx, grid.fy) > cutoff
+            )
+            high_lags = (
+                covariance_kernel(high, fft_side) + completion[0],
+                covariance_kernel(high, fine_side)
+                + AtmosphericPhaseModel.tail_lags(grid, fine_side),
+            )
+        elif phase is not None:
+            field = resampled_field(pupil, config.pupil.amplitude, phase)
+        gain = correction.gain
+        joint = None
+        if gain:
+            joint = TwoStageCovariance.prepare(
+                grid,
+                layers,
+                lenslets,
+                interaction,
+                weights,
+                temporal_covariance,
+                correction.residual_control,
+                correction.common_control,
+            )
+            basis = np.column_stack(
+                (basis, correction.science_dm._projected_phase(pupil))
+            )
+            command_means = joint.common_means
+        else:
+            covariance, modes, command_means = command_moments(
+                grid,
+                layers,
+                lenslets,
+                interaction,
+                weights,
+                temporal_covariance,
+                correction.common_control,
+            )
+        working_basis = basis.astype(dtype, copy=False)
+        probe_pairs = precision_probe_pairs(pupil) if dtype == np.float32 else None
+        metal_queries = None
+        if backend == "mps":
+            metal_queries = MpsScienceCommandQueries(
+                grid,
+                layers,
+                lenslets,
+                pupil,
+                tilt_modes,
+                weights,
+                command_means,
+                joint,
+                gain,
+            )
+
+        def phase_command_cross(field_directions, science_weights, precision):
+            if gain:
+                return joint.field_cross(
+                    grid,
+                    layers,
+                    lenslets,
+                    pupil,
+                    tilt_modes,
+                    weights,
+                    science_weights,
+                    field_directions,
+                    gain,
+                    dtype=precision,
+                )
+            query_options = {}
+            if metal_queries is not None and precision == np.float32:
+                query_options["queries"] = metal_queries
+            return science_command(
+                grid,
+                layers,
+                lenslets,
+                pupil,
+                weights,
+                tilt_modes,
+                modes,
+                command_means,
+                field_directions,
+                dtype=precision,
+                **query_options,
+            )
+
+        metal = None
+        if backend == "mps":
+            metal = MpsPupilOptics(
+                pupil, working_basis, field if optics is None else optics.field
+            )
+            probe_rows, probe_cross_pairs = np.unique(probe_pairs, return_inverse=True)
+            probe_cross_pairs = probe_cross_pairs.reshape(probe_pairs.shape)
+            probe_rows = metal.x.new_tensor(probe_rows)
+
+        prepared = _PreparedOptics(
+            config, period, image_side, phase, pupil, field, optics, high_lags, metal
+        )
+        sky_directions = config.science_sources.directions.to(u.rad)
+        azimuths = science_azimuths(config.science_sources)
+        directions = tangent_directions(sky_directions.value)
+        chromatic_model = ChromaticPhaseModel(config, wavelength)
+        images = np.empty((len(directions), image_side, image_side))
+        # Bound the intermediate phase/command arrays for larger fields.
+        batch_size = max(1, (256 * 1024**2) // (8 * len(basis) * len(weights)))
+        if metal_queries is not None:
+            batch_size = min(batch_size, metal_queries.direction_batch_size)
+        science_matrices = None
+        if gain:
+            science_shape = (
+                len(correction.science_dm.actuator_positions),
+                lenslets.slope_count,
+            )
+            science_matrices = partial(
+                correction.science_reconstructor._directional_matrices,
+                shape=science_shape,
+                backend=backend,
+            )
+        fit_ahead = science_matrices if metal is not None else None
+        with _field_batches(sky_directions, batch_size, fit_ahead) as batches:
+            for batch, take_science_weights in batches:
+                batch_directions = directions[batch]
+                if take_science_weights is not None:
+                    streams = metal_queries.two_stage_streams(batch_directions, joint)
+                    science_weights = take_science_weights()
+                    cross = metal_queries.contract_two_stage_cross(
+                        streams, science_weights
+                    )
+                    del streams
+                else:
+                    science_weights = None
+                    if gain:
+                        science_weights = science_matrices(sky_directions[batch])
+                    cross = phase_command_cross(
+                        batch_directions, science_weights, dtype
+                    )
+                if gain:
+                    covariances = [
+                        joint.command_covariance(command_weights)
+                        for command_weights in science_weights
+                    ]
+                else:
+                    covariances = [covariance] * len(batch_directions)
+                for index, (
+                    image,
+                    azimuth,
+                    phase_command,
+                    command_covariance,
+                ) in enumerate(
+                    zip(images[batch], azimuths[batch], cross, covariances, strict=True)
+                ):
+                    chromatic = chromatic_model.power(
+                        grid, layers, fft_side, cutoff, azimuth
+                    )
+                    phase_residual = self._calculate_phase_residual(
+                        pupil,
+                        source,
+                        chromatic,
+                        auxiliary_modes,
+                        working_basis,
+                        command_covariance,
+                        phase_command,
+                        dtype,
+                    )
+                    use_float64 = False
+                    if probe_pairs is not None:
+                        probe_cross = phase_command
+                        probe_options = {}
+                        if metal is not None:
+                            probe_cross = phase_command[probe_rows].cpu().numpy()
+                            probe_options["cross_pairs"] = probe_cross_pairs
+                        use_float64 = phase_pairs_need_float64(
+                            pupil,
+                            probe_pairs,
+                            phase_residual.source,
+                            basis,
+                            command_covariance,
+                            probe_cross,
+                            **probe_options,
+                        )
+                    if not use_float64:
+                        try:
+                            image[:], _ = self._form_psf(prepared, phase_residual)
+                        except InvalidCovarianceOptics:
+                            if probe_pairs is None:
+                                raise
+                        else:
+                            continue
+
+                    # Rebuild the cross moments for this point before rendering in
+                    # float64. The fitted commands and joint covariance can be reused.
+                    point = slice(index, index + 1)
+                    point_weights = (
+                        None if science_weights is None else science_weights[point]
+                    )
+                    precise_cross = phase_command_cross(
+                        batch_directions[point], point_weights, np.float64
+                    )[0]
+                    phase_residual = replace(
+                        phase_residual,
+                        basis=basis,
+                        phase_command=precise_cross,
+                        dtype=np.dtype(np.float64),
+                    )
+                    image[:], _ = self._form_psf(
+                        prepared, phase_residual, use_metal=False
+                    )
+        return images, pupil.full_flux if optics is None else optics.full_flux
+
+    @staticmethod
+    def _calculate_phase_residual(
+        pupil,
+        source,
+        chromatic,
+        auxiliary_modes,
+        basis,
+        command_covariance,
+        phase_command,
+        dtype,
+    ):
+        """Combine the atmospheric and command moments for one science direction."""
+        extra = pupil.stationary_moments(chromatic.sum(axis=0), auxiliary_modes)
+        field_source = tuple(a + b for a, b in zip(source, extra, strict=True))
+        return _PhaseResidual(
+            field_source, basis, command_covariance, phase_command, dtype
+        )
+
+    @staticmethod
+    def _form_psf(prepared, phase_residual, *, use_metal=True):
+        """Form the detector image and return its full-plane flux."""
+        config, image_side = prepared.config, prepared.image_side
+        origin = config.detector_origin
+        if phase_residual is None:
+            if prepared.phase is None:
+                return _diffraction_image(
+                    config.pupil.amplitude,
+                    config.pupil.pitch.to_value(u.m),
+                    prepared.period,
+                    image_side,
+                    origin,
+                )
+            return static_diffraction(
+                config, prepared.phase, prepared.period, image_side
+            )
+
+        pupil = prepared.pupil
+        optics = prepared.original_map
+        if use_metal and prepared.metal is not None:
+            lags = prepared.metal.coherence_lags(
+                phase_residual.source,
+                phase_residual.command_covariance,
+                phase_residual.phase_command,
+            )
+            if optics is None:
+                image = image_from_signed_lags(lags, pupil.side, image_side, origin)
+            else:
+                image = optics.image_from_lags(
+                    lags, image_side, origin, prepared.high_lags
+                )
+        else:
+            residual = ResidualCovariance(
+                pupil,
+                phase_residual.source,
+                phase_residual.basis,
+                phase_residual.command_covariance,
+                phase_residual.phase_command,
+                dtype=phase_residual.dtype,
+            )
+            if optics is None:
+                image = coherence_image(
+                    pupil, residual, image_side, origin, prepared.field
+                )
+            else:
+                image = optics.image(residual, image_side, origin, prepared.high_lags)
+        return image, pupil.full_flux if optics is None else optics.full_flux

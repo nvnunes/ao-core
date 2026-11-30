@@ -1,157 +1,10 @@
-"""Phase spectra for the finite-cell high-order reconstruction."""
-
-from dataclasses import dataclass
+"""Phase errors from a difference between guide and science wavelengths."""
 
 import numpy as np
 from astropy import units as u
 
-from ._ho_reconstruction import piston_filter
-from .atmosphere import (
-    frozen_flow_frequency,
-    project_atmosphere,
-    von_karman_spectrum,
-)
-
-
-@dataclass(frozen=True)
-class PhaseGrid:
-    period: float
-    diameter: float
-    lenslet_count: int
-    fried: float
-    outer_scale: float
-    base_side: int
-    fx: np.ndarray
-    fy: np.ndarray
-    kernel_side: int
-
-    @property
-    def spacing(self):
-        return 1 / self.period
-
-
-@dataclass(frozen=True)
-class PhaseLayer:
-    height: float
-    cone_scale: float
-    weight: float
-    power: np.ndarray
-    gradient: np.ndarray
-    temporal: np.ndarray
-    footprints: np.ndarray
-    residual_shift: np.ndarray | None = None
-
-
-def science_azimuths(sources):
-    """Return azimuths in radians, retaining any supplied on-axis direction."""
-    directions = sources.directions.to_value(u.rad)
-    azimuths = np.arctan2(directions[:, 1], directions[:, 0])
-    on_axis = np.all(directions == 0, axis=1)
-    azimuths[on_axis] = (
-        0 if sources.azimuth is None else sources.azimuth[on_axis].to_value(u.rad)
-    )
-    return azimuths
-
-
-def phase_layers(
-    config,
-    period,
-    diameter,
-    sensing,
-    common_control,
-    residual,
-    wavelength,
-    optical_side,
-):
-    """Build projected atmospheric layers and their sensing responses.
-
-    See Eqs. (1)–(8) for finite-source footprint contraction and
-    translation. [Plantet et al. (2022)](https://arxiv.org/pdf/2209.00931)
-    """
-    atmosphere, _ = project_atmosphere(
-        config.atmosphere, config.telescope.zenith_angle
-    )
-    if any(
-        getattr(atmosphere, name) is None
-        for name in (
-            "outer_scale",
-            "layer_weights",
-            "wind_speeds",
-            "wind_directions",
-        )
-    ):
-        raise ValueError(
-            "HO atmosphere requires an outer scale, layer weights and wind vectors"
-        )
-    pitch = sensing._lenslets.pitch
-    layer_weights = atmosphere.layer_weights.value
-    if layer_weights.sum() <= 0:
-        raise ValueError("HO atmospheric layer weights must sum to positive power")
-    layer_weights = layer_weights / layer_weights.sum()
-    fried = atmosphere.fried_parameter.to_value(u.m) * (
-        wavelength / atmosphere.reference_wavelength.to_value(u.m)
-    ) ** (6 / 5)
-    outer_scale = atmosphere.outer_scale.to_value(u.m)
-    base = round(period / pitch)
-    if base < 2 or base % 2 or not np.isclose(base * pitch, period, rtol=1e-10, atol=0):
-        raise ValueError(
-            "The Fourier period must contain an even integer number of lenslets"
-        )
-    count = 7 * base
-    modes = (np.arange(count) - count // 2) / period
-    fx, fy = np.meshgrid(modes, modes, indexing="ij")
-    power = von_karman_spectrum(fx, fy, fried, outer_scale) / period**2
-    power[0] = power[:, 0] = 0
-    power[count // 2, count // 2] = 0
-    layers = []
-    fx_quantity = u.Quantity(fx, 1 / u.m, copy=False)
-    fy_quantity = u.Quantity(fy, 1 / u.m, copy=False)
-    for height, weight, speed, angle in zip(
-        atmosphere.layer_heights,
-        layer_weights,
-        atmosphere.wind_speeds.to_value(u.m / u.s),
-        atmosphere.wind_directions.to_value(u.rad),
-        strict=True,
-    ):
-        frequency = frozen_flow_frequency(fx, fy, speed, angle)
-        temporal = common_control.transfer(
-            u.Quantity(frequency, u.Hz, copy=False), loop=config.high_order_loop
-        )
-        residual_shift = None
-        if residual is not None and residual.gain:
-            residual_shift = (
-                speed
-                * residual.delay.to_value(u.s)
-                * np.array([np.cos(angle), np.sin(angle)])
-            )
-        slopes = sensing.layer_response(
-            layer_height=height, fx=fx_quantity, fy=fy_quantity
-        )
-        layers.append(
-            PhaseLayer(
-                height.to_value(u.m),
-                slopes.cone_scale,
-                weight,
-                weight * power,
-                slopes.gradient,
-                temporal,
-                slopes.footprints.to_value(u.m),
-                residual_shift,
-            )
-        )
-    kernel_side = 1 << (max(count, 4 * optical_side) - 1).bit_length()
-    return PhaseGrid(
-        period,
-        diameter,
-        sensing._lenslets.count,
-        fried,
-        outer_scale,
-        base,
-        fx,
-        fy,
-        kernel_side,
-    ), layers
-
+from ..atmosphere import von_karman_spectrum
+from ._reconstruction import piston_filter
 
 # Mathar (2007), Table I, arranged by the terms of Eq. 7. Wavenumber is cm⁻¹.
 _MATHAR = np.array(
@@ -354,3 +207,47 @@ def chromatic_power(
     result[0, band, band] = power * refraction * (radial < cutoff)
     result[1, band, band] = power * fractional_difference**2
     return result
+
+
+class ChromaticPhaseModel:
+    """Prepare refractivity and evaluate wavelength-dependent HO phase errors."""
+
+    def __init__(self, config, wavelength):
+        """Resolve the guide and science refractive indices for a science wavelength in metres."""
+        zenith = config.telescope.zenith_angle
+        zenith = 0.0 if zenith is None else zenith.to_value(u.rad)
+        guide = config.high_order_sources.wavelengths[0].to_value(u.m)
+        refractivity_difference = fractional_difference = 0.0
+        if guide != wavelength:
+            air_conditions = {
+                "temperature_k": config.air_temperature.to_value(u.K),
+                "pressure_pa": config.air_pressure.to_value(u.Pa),
+                "relative_humidity": config.relative_humidity.to_value(u.one),
+                "ciddor_compressibility": config.ciddor_compressibility,
+            }
+            guide_index = refractivity(guide, **air_conditions)
+            refractivity_difference = (
+                refractivity(wavelength, **air_conditions) - guide_index
+            )
+            fractional_difference = refractivity_difference / guide_index
+        self._zenith = zenith
+        self._difference = refractivity_difference
+        self._fraction = fractional_difference
+
+    def power(self, grid, layers, optical_side, cutoff, azimuth):
+        """Return differential refraction and correction chromatism by frequency bin.
+
+        The result has shape `(2, optical_side, optical_side)`, with
+        differential refraction first. The spatial cutoff is in cycles per
+        metre and the field azimuth is in radians.
+        """
+        return chromatic_power(
+            grid,
+            layers,
+            optical_side,
+            cutoff,
+            self._difference,
+            self._fraction,
+            self._zenith,
+            azimuth,
+        )

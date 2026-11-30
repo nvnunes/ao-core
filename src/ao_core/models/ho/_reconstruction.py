@@ -12,8 +12,8 @@ import numpy as np
 from scipy import fft, linalg, ndimage, special
 from scipy.signal import CZT
 
-from ._lag_transfer import cubic_stencil
-from .atmosphere import von_karman_spectrum
+from .._lag_transfer import cubic_stencil
+from ..atmosphere import von_karman_spectrum
 
 
 def fourier_sum(spectrum, spacing, start, step, size):

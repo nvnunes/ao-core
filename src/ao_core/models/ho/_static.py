@@ -7,7 +7,10 @@ static optics in 0396d12, a89635c and b0d6faf.
 import numpy as np
 from scipy import fft
 
-from ._ho_optics import (
+from .._lag_transfer import CubicLagTransfer
+from ..optics import _pupil_autocorrelation
+from ..pupil import _pupil_tilt_fit
+from ._optics import (
     NATIVE_OPTICAL_SIDE,
     OpticalPupil,
     coherence_lags,
@@ -17,10 +20,7 @@ from ._ho_optics import (
     sample_pupil_map,
     validate_detector_intensity,
 )
-from ._ho_reconstruction import fourier_sum
-from ._lag_transfer import CubicLagTransfer
-from .optics import _pupil_autocorrelation
-from .pupil import _pupil_tilt_fit
+from ._reconstruction import fourier_sum
 
 
 def _phase_variance(phase, power):

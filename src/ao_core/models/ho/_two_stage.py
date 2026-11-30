@@ -4,17 +4,13 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from ._ho_covariance import (
+from ..atmosphere import frozen_flow_frequency
+from ._covariance import (
     ScienceCommandQueries,
     _slope_response,
     add_slope_mean_cross,
 )
-from ._ho_reconstruction import fourier_sum, slope_matrix
-
-
-def _delay_transfer(grid, layer, gain):
-    x, y = layer.residual_shift
-    return gain * np.exp(2j * np.pi * (grid.fx * x + grid.fy * y))
+from ._reconstruction import fourier_sum, slope_matrix
 
 
 def _raw_temporal_moments(grid, layers, lenslets, delay_transfers, include_primary):
@@ -102,7 +98,9 @@ class TwoStageCovariance:
     mean_modes: tuple[tuple[np.ndarray, np.ndarray, np.ndarray], ...]
 
     @classmethod
-    def prepare(cls, grid, layers, lenslets, interaction, rows, primary, gain, control):
+    def prepare(
+        cls, grid, layers, lenslets, interaction, rows, primary, residual, control
+    ):
         count = 2 * len(lenslets.offsets)
         samples = len(lenslets.cells)
         means = np.kron(np.eye(count), np.ones((samples, 1)) / np.sqrt(samples))
@@ -115,7 +113,14 @@ class TwoStageCovariance:
             axis=1,
         )
 
-        transfers = [_delay_transfer(grid, layer, gain) for layer in layers]
+        transfers = [
+            residual.transfer(
+                frozen_flow_frequency(
+                    grid.fx, grid.fy, layer.wind_speed, layer.wind_direction
+                )
+            )
+            for layer in layers
+        ]
         raw = _raw_temporal_moments(grid, layers, lenslets, transfers, primary is None)
         if primary is not None:
             raw = (primary, *raw)
@@ -152,7 +157,7 @@ class TwoStageCovariance:
             covariance,
             (common_map, science_mean_map),
             feedback,
-            gain,
+            residual.gain,
         )
         # Keep joint command moments in float64 for the optical retry.
         return cls(

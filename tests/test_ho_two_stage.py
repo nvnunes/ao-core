@@ -1,14 +1,15 @@
 from types import SimpleNamespace
 
 import numpy as np
+from astropy import units as u
 
-from ao_core.models._ho_atmosphere import PhaseLayer
-from ao_core.models._ho_optics import OpticalPupil, ResidualCovariance
-from ao_core.models._ho_reconstruction import gaussian_slopes, lenslet_gradient
-from ao_core.models._ho_responses import Lenslets
-from ao_core.models._ho_two_stage import TwoStageCovariance, _stream_covariances
 from ao_core.models.control import polc_transfer
-from ao_core.models.ho_psf import ProjectedPolc
+from ao_core.models.ho import DelayedResidualResponse, ProjectedPolcController
+from ao_core.models.ho._atmosphere import PhaseLayer
+from ao_core.models.ho._optics import OpticalPupil, ResidualCovariance
+from ao_core.models.ho._reconstruction import gaussian_slopes, lenslet_gradient
+from ao_core.models.ho._responses import Lenslets
+from ao_core.models.ho._two_stage import TwoStageCovariance, _stream_covariances
 
 
 def test_stream_covariance_retains_small_positive_variance_after_cancellation():
@@ -47,7 +48,16 @@ def test_two_stage_residual_covariance_matches_direct_phase_subtraction():
     science_transfer = gain * np.exp(-2j * np.pi * speed * delay * interval)
     gradient = lenslet_gradient(fx, fy, lenslets.pitch, 1.0)
     layer = PhaseLayer(
-        0.0, 1.0, 1.0, power, gradient, primary, offsets, wind * delay * interval
+        0.0,
+        1.0,
+        1.0,
+        power,
+        gradient,
+        primary,
+        offsets,
+        wind * delay * interval,
+        np.linalg.norm(wind),
+        np.arctan2(wind[1], wind[0]),
     )
     measured = np.concatenate(
         [
@@ -78,8 +88,8 @@ def test_two_stage_residual_covariance_matches_direct_phase_subtraction():
         interaction,
         rows,
         covariance(unprojected, unprojected),
-        gain,
-        ProjectedPolc(),
+        DelayedResidualResponse(gain, delay * interval * u.s),
+        ProjectedPolcController(),
     )
     result = TwoStageCovariance.prepare(*prepare_inputs)
     feedback = interaction @ rows

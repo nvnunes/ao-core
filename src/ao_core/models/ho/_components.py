@@ -5,28 +5,25 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from functools import cached_property
-from typing import Protocol
 
 import numpy as np
 from astropy import units as u
 from scipy import linalg
 
-from ._ho_reconstruction import (
+from ..config import FittingConfig, LoopConfig
+from ..control import polc_transfer
+from ._reconstruction import (
     DirectionalCommandFit,
     lenslet_covariances,
     phase_slope_covariance,
     solve_commands,
 )
-from ._ho_responses import (
+from ._responses import (
     CommandLayout,
-    GaussianDm,
     PreparedDm,
-    PreparedSensing,
-    ShackHartmannSensing,
+    PreparedWfs,
     tangent_directions,
 )
-from .config import FittingConfig, LoopConfig
-from .control import polc_transfer
 
 
 def _fitting_weights(weights, count):
@@ -152,18 +149,18 @@ class PreparedReconstructor(ABC):
         ]
 
 
-class Reconstructor(Protocol):
+class BaseReconstructor(ABC):
     """Reconstruction component assembled with resolved sensing and a DM."""
 
+    @abstractmethod
     def prepare(
         self,
         *,
-        sensing: PreparedSensing,
+        sensing: PreparedWfs,
         dm: PreparedDm,
         prior: SlopePrior,
     ) -> PreparedReconstructor:
         """Bind the reconstructor to the geometry and the available design prior."""
-        ...
 
 
 class _PreparedPhaseFit(PreparedReconstructor):
@@ -207,7 +204,7 @@ class _PreparedPhaseFit(PreparedReconstructor):
         ]
 
 
-class PhaseFitReconstructor:
+class PhaseFitReconstructor(BaseReconstructor):
     """Estimate target phase from raw slopes and fit it to the actuator basis.
 
     The minimum-variance covariance regression follows Eq. (5) of
@@ -218,7 +215,7 @@ class PhaseFitReconstructor:
     def prepare(
         self,
         *,
-        sensing: PreparedSensing,
+        sensing: PreparedWfs,
         dm: PreparedDm,
         prior: SlopePrior,
     ) -> PreparedReconstructor:
@@ -226,7 +223,7 @@ class PhaseFitReconstructor:
         return _PreparedPhaseFit(dm._phase_fit(sensing), prior, prior._factor)
 
 
-class MatrixReconstructor(PreparedReconstructor):
+class MatrixReconstructor(BaseReconstructor, PreparedReconstructor):
     """A fixed actuator-by-slope operator in a declared physical layout.
 
     Slopes are phase gradients in radians per metre and commands are phase
@@ -246,7 +243,7 @@ class MatrixReconstructor(PreparedReconstructor):
     def prepare(
         self,
         *,
-        sensing: PreparedSensing,
+        sensing: PreparedWfs,
         dm: PreparedDm,
         prior: SlopePrior,
     ) -> PreparedReconstructor:
@@ -281,11 +278,49 @@ def common_fit_target(reconstructor, fitting: FittingConfig | None):
     )
 
 
-class ProjectedPolc:
+class PreparedController(ABC):
+    """A controller bound to the timing and gain of its correction stage."""
+
+    @abstractmethod
+    def transfer(self, frequencies: np.ndarray) -> np.ndarray:
+        """Evaluate the temporal transfer at signed frequencies in Hz.
+
+        Return the dimensionless correction response with the shape of the
+        input grid. Zero-gain POLC returns real zeros.
+        """
+
+
+class BaseController(ABC):
+    """HO controller configured for the common or science correction stage."""
+
+    @abstractmethod
+    def prepare(
+        self, *, loop: LoopConfig, common_frame_interval: u.Quantity
+    ) -> PreparedController:
+        """Bind the gain and delay to the loop clock used by the stage."""
+
+
+@dataclass(frozen=True)
+class _PreparedPolc(PreparedController):
+    gain: float
+    frame_interval: float
+    delay_frames: int
+
+    def transfer(self, frequencies: np.ndarray) -> np.ndarray:
+        if self.gain == 0:
+            return np.zeros_like(frequencies)
+        return polc_transfer(
+            frequencies, self.gain, self.frame_interval, self.delay_frames
+        )
+
+
+class ProjectedPolcController(BaseController):
     """Closed-loop pseudo-open-loop control with sensor-mean removal."""
 
-    def transfer(self, frequencies: u.Quantity, *, loop: LoopConfig) -> np.ndarray:
-        """Return the scalar complex response on signed temporal frequencies in Hz."""
+    def prepare(
+        self, *, loop: LoopConfig, common_frame_interval: u.Quantity
+    ) -> PreparedController:
+        """Bind the projected POLC transfer to the common loop settings."""
         if (
             loop is None
             or loop.gain is None
@@ -299,11 +334,7 @@ class ProjectedPolc:
             raise ValueError(
                 "Projected POLC requires gain in [0, 1] and whole-frame delay"
             )
-        hz = frequencies.to_value(u.Hz)
-        if loop.gain.value == 0:
-            return np.zeros_like(hz)
-        return polc_transfer(
-            hz,
+        return _PreparedPolc(
             loop.gain.value,
             loop.frame_interval.to_value(u.s),
             int(loop.delay_frames),
@@ -339,17 +370,32 @@ class ProjectedPolc:
 
 
 @dataclass(frozen=True)
-class DelayedResidualResponse:
+class DelayedResidualResponse(PreparedController):
     """Science DM gain and time delay applied to the residual slopes."""
 
     gain: float
     delay: u.Quantity
 
+    def shift(self, wind_speed: float, wind_direction: float) -> np.ndarray:
+        """Return the x/y displacement in metres during the command delay.
 
-class DelayedResidualControl:
+        Wind speed is in metres per second and direction is in radians.
+        """
+        return (
+            wind_speed
+            * self.delay.to_value(u.s)
+            * np.array([np.cos(wind_direction), np.sin(wind_direction)])
+        )
+
+    def transfer(self, frequencies: np.ndarray) -> np.ndarray:
+        """Return the complex gain and delay response on the signed Hz grid."""
+        return self.gain * np.exp(-2j * np.pi * frequencies * self.delay.to_value(u.s))
+
+
+class DelayedResidualController(BaseController):
     """Apply gain and delay to the slopes left by the common correction."""
 
-    def response(
+    def prepare(
         self,
         *,
         loop: LoopConfig,
@@ -375,49 +421,3 @@ class DelayedResidualControl:
         return DelayedResidualResponse(
             gain, (loop.delay_frames * common_frame_interval).to(u.s)
         )
-
-
-@dataclass(frozen=True, kw_only=True)
-class HoPsfStage:
-    """DM response, reconstruction and control for one HO correction stage."""
-
-    dm: GaussianDm
-    reconstructor: Reconstructor
-    control: ProjectedPolc | DelayedResidualControl
-
-
-@dataclass(frozen=True, kw_only=True)
-class HoPsfComponents:
-    """Scientific components for the common DM and optional science DM."""
-
-    sensing: ShackHartmannSensing
-    common_stage: HoPsfStage
-    science_stage: HoPsfStage | None = None
-
-    def __post_init__(self):
-        if not isinstance(self.common_stage.control, ProjectedPolc):
-            raise TypeError("The common stage requires a ProjectedPolc controller")
-        if self.science_stage is not None and not isinstance(
-            self.science_stage.control, DelayedResidualControl
-        ):
-            raise TypeError(
-                "The science stage requires a DelayedResidualControl controller"
-            )
-
-
-def default_components(two_stage):
-    return HoPsfComponents(
-        sensing=ShackHartmannSensing(),
-        common_stage=HoPsfStage(
-            dm=GaussianDm(),
-            reconstructor=PhaseFitReconstructor(),
-            control=ProjectedPolc(),
-        ),
-        science_stage=HoPsfStage(
-            dm=GaussianDm(),
-            reconstructor=PhaseFitReconstructor(),
-            control=DelayedResidualControl(),
-        )
-        if two_stage
-        else None,
-    )

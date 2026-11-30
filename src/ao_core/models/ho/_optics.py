@@ -8,15 +8,15 @@ pupil calculation (0396d12, 2e3ff53, a89635c, b0d6faf).
 import numpy as np
 from scipy import fft, ndimage
 
-from ._ho_reconstruction import covariance_kernel
-from .optics import (
+from ..optics import (
     _coherence_from_variance_buffer,
     _image_from_otf,
     _phase_difference_variance_inplace,
     _pupil_autocorrelation,
     _sum_pairs_by_lag,
 )
-from .pupil import _pupil_tilt_fit
+from ..pupil import _pupil_tilt_fit
+from ._reconstruction import covariance_kernel
 
 NATIVE_OPTICAL_SIDE = 512
 _PROBE_PAIRS_PER_GROUP = 32

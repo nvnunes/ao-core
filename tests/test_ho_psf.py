@@ -5,14 +5,6 @@ import numpy as np
 import pytest
 from astropy import units as u
 
-from ao_core.models import (
-    _ho_atmosphere,
-    _ho_common,
-    _ho_metal,
-    _ho_metal_queries,
-    _ho_optics,
-    ho_psf,
-)
 from ao_core.models.config import (
     AtmosphereConfig,
     DeformableMirrorConfig,
@@ -25,19 +17,23 @@ from ao_core.models.config import (
     TelescopeConfig,
     load_ao_configuration,
 )
-from ao_core.models.ho_psf import (
-    DelayedResidualControl,
+from ao_core.models.ho import (
+    BaseReconstructor,
+    DelayedResidualController,
     GaussianDm,
-    HoPsfComponents,
     HoPsfConfiguration,
     HoPsfModel,
     HoPsfRequest,
-    HoPsfStage,
     MatrixReconstructor,
     PhaseFitReconstructor,
     PreparedReconstructor,
-    ProjectedPolc,
-    ShackHartmannSensing,
+    ProjectedPolcController,
+    ShackHartmannWfs,
+    _atmosphere,
+    _metal,
+    _metal_queries,
+    _model,
+    _optics,
     decode_ho_psf,
 )
 
@@ -101,14 +97,14 @@ def test_model_precision_selection(monkeypatch):
     def unavailable():
         raise RuntimeError("Metal execution unavailable")
 
-    monkeypatch.setattr(ho_psf, "require_mps", unavailable)
+    monkeypatch.setattr(_model, "require_mps", unavailable)
     with pytest.raises(RuntimeError, match="Metal execution unavailable"):
         HoPsfModel(backend="mps")
 
 
 @pytest.fixture
 def corrected_config(config, monkeypatch):
-    monkeypatch.setattr(_ho_common, "NATIVE_OPTICAL_SIDE", 32)
+    monkeypatch.setattr(_model, "NATIVE_OPTICAL_SIDE", 32)
     common_dm = DeformableMirrorConfig(
         actuator_count=5,
         pitch=1 * u.m,
@@ -154,7 +150,7 @@ def test_mixed_precision_corrected_prediction(
     if backend == "mps":
         request.getfixturevalue("mps_device")
     prediction_request = HoPsfRequest(config=corrected_config)
-    phase_pairs_need_float64 = _ho_common.phase_pairs_need_float64
+    phase_pairs_need_float64 = _model.phase_pairs_need_float64
     probe_calls = []
 
     def track_probe(*args, **options):
@@ -165,12 +161,12 @@ def test_mixed_precision_corrected_prediction(
             return False
         return phase_pairs_need_float64(*args, **options)
 
-    monkeypatch.setattr(_ho_common, "phase_pairs_need_float64", track_probe)
+    monkeypatch.setattr(_model, "phase_pairs_need_float64", track_probe)
     default = HoPsfModel().predict(prediction_request)
     assert not probe_calls
 
     cross_calls = []
-    field_cross = _ho_common.TwoStageCovariance.field_cross
+    field_cross = _model.TwoStageCovariance.field_cross
 
     def record_cross(cross, dtype):
         cross_calls.append((np.dtype(dtype).name, len(cross)))
@@ -186,17 +182,17 @@ def test_mixed_precision_corrected_prediction(
         return record_cross(field_cross(self, *args, dtype=dtype), dtype)
 
     optical_dtypes = []
-    coherence_lags = _ho_optics.coherence_lags
+    coherence_lags = _optics.coherence_lags
 
     def track_optics(pupil, residual, field):
         optical_dtypes.append(residual.diagonal.dtype.name)
         return coherence_lags(pupil, residual, field)
 
-    monkeypatch.setattr(_ho_common.TwoStageCovariance, "field_cross", track_cross)
-    monkeypatch.setattr(_ho_optics, "coherence_lags", track_optics)
+    monkeypatch.setattr(_model.TwoStageCovariance, "field_cross", track_cross)
+    monkeypatch.setattr(_optics, "coherence_lags", track_optics)
     if backend == "mps":
-        integrate = _ho_metal.MpsPupilOptics.coherence_lags
-        query_type = _ho_metal_queries.MpsScienceCommandQueries
+        integrate = _metal.MpsPupilOptics.coherence_lags
+        query_type = _metal_queries.MpsScienceCommandQueries
         contract = query_type.contract_two_stage_cross
 
         def track_metal_optics(self, *args):
@@ -209,14 +205,12 @@ def test_mixed_precision_corrected_prediction(
             return record_cross(cross, np.float32)
 
         monkeypatch.setattr(query_type, "contract_two_stage_cross", track_metal_cross)
-        monkeypatch.setattr(
-            _ho_metal.MpsPupilOptics, "coherence_lags", track_metal_optics
-        )
+        monkeypatch.setattr(_metal.MpsPupilOptics, "coherence_lags", track_metal_optics)
     model = HoPsfModel(backend=backend, precision="float32")
     first_batch = 2 if backend == "mps" else 3
     if route == "float64_failure":
         with pytest.raises(
-            _ho_optics.InvalidCovarianceOptics, match="nonfinite PSF intensity"
+            _optics.InvalidCovarianceOptics, match="nonfinite PSF intensity"
         ):
             model.predict(prediction_request)
         assert optical_dtypes == ["float32", "float64"]
@@ -259,17 +253,17 @@ def mps_device():
 
 @pytest.fixture
 def ho_components():
-    return HoPsfComponents(
-        sensing=ShackHartmannSensing(),
-        common_stage=HoPsfStage(
+    return HoPsfModel.Components(
+        wfs=ShackHartmannWfs(),
+        common_stage=HoPsfModel.Stage(
             dm=GaussianDm(),
             reconstructor=PhaseFitReconstructor(),
-            control=ProjectedPolc(),
+            control=ProjectedPolcController(),
         ),
-        science_stage=HoPsfStage(
+        science_stage=HoPsfModel.Stage(
             dm=GaussianDm(),
             reconstructor=PhaseFitReconstructor(),
-            control=DelayedResidualControl(),
+            control=DelayedResidualController(),
         ),
     )
 
@@ -305,10 +299,10 @@ def test_explicit_ho_components_match_defaults(
 def test_invalid_common_fit_target_is_rejected_before_phase(
     corrected_config, monkeypatch, weights
 ):
-    def phase_layers(*args):
+    def prepare_atmosphere(*args):
         pytest.fail("Built atmospheric spectra before validating the fit target")
 
-    monkeypatch.setattr(_ho_common, "phase_layers", phase_layers)
+    monkeypatch.setattr(_atmosphere.AtmosphericPhaseModel, "prepare", prepare_atmosphere)
     fitting = (
         None
         if weights is None
@@ -361,7 +355,7 @@ def test_reconstructor_can_reuse_matrix_storage(
     common_rows = rng.normal(scale=0.04, size=layout.shape)
     science_rows = rng.normal(scale=0.04, size=layout.shape)
 
-    class ReusedMatrix(PreparedReconstructor):
+    class ReusedMatrix(BaseReconstructor, PreparedReconstructor):
         def __init__(self, rows, storage, reuse):
             self.rows = rows
             self.storage = storage
@@ -440,11 +434,11 @@ def test_supplied_common_matrix_matches_direct_covariance_and_psf(
             np.empty((0, 0)),
         )
 
-    monkeypatch.setattr(_ho_atmosphere, "von_karman_spectrum", spectrum)
-    monkeypatch.setattr(_ho_common, "atmospheric_tail", no_tail)
+    monkeypatch.setattr(_atmosphere, "von_karman_spectrum", spectrum)
+    monkeypatch.setattr(_atmosphere.AtmosphericPhaseModel, "tail", no_tail)
 
     captured = {}
-    render = _ho_common.coherence_image
+    render = _model.coherence_image
 
     def capture(pupil, residual, *args, **kwargs):
         captured["residual"] = residual
@@ -458,7 +452,7 @@ def test_supplied_common_matrix_matches_direct_covariance_and_psf(
             captured["science_dm"] = dm
             return fit
 
-    monkeypatch.setattr(_ho_common, "coherence_image", capture)
+    monkeypatch.setattr(_model, "coherence_image", capture)
     prediction_request = HoPsfRequest(config=config)
     layout = HoPsfModel().command_layout(prediction_request, stage="common")
     positions = layout.actuator_positions.to_value(u.m)
@@ -490,7 +484,7 @@ def test_supplied_common_matrix_matches_direct_covariance_and_psf(
     common_dm = components.common_stage.dm.prepare(
         config=config.mirrors[0], pupil=config.pupil
     )
-    sensing = components.sensing.prepare(
+    sensing = components.wfs.prepare(
         pupil=config.pupil,
         telescope=config.telescope,
         guides=config.high_order_sources,
@@ -575,7 +569,7 @@ def test_corrected_prediction_without_tilt_removal(corrected_config, request, ba
 def test_metal_residual_lags(
     corrected_config, mps_device, monkeypatch, record_property, correction
 ):
-    monkeypatch.setattr(_ho_common, "NATIVE_OPTICAL_SIDE", 64)
+    monkeypatch.setattr(_model, "NATIVE_OPTICAL_SIDE", 64)
     config = replace(
         corrected_config,
         pupil=Pupil(amplitude=np.ones((32, 32)), pitch=0.125 * u.m),
@@ -602,7 +596,7 @@ def test_metal_residual_lags(
         config = replace(config, residual_high_order_loop=LoopConfig(gain=0 * u.one))
         # Allow one layer on Metal to exercise eviction and reuse of host planes.
         monkeypatch.setattr(
-            _ho_metal_queries.MpsScienceCommandQueries,
+            _metal_queries.MpsScienceCommandQueries,
             "kernel_cache_bytes",
             2 * 256**2 * 4,
         )
@@ -623,11 +617,11 @@ def test_metal_residual_lags(
     mps_cross = []
     probe_samples = []
     kernel_preparations = []
-    preflight = _ho_common.phase_pairs_need_float64
-    integrate = _ho_metal.MpsPupilOptics.coherence_lags
-    slope_kernels = _ho_metal_queries.slope_kernels
-    kernel_pair = _ho_metal_queries.MpsScienceCommandQueries._kernel_pair
-    upload = _ho_metal_queries.MpsScienceCommandQueries._upload
+    preflight = _model.phase_pairs_need_float64
+    integrate = _metal.MpsPupilOptics.coherence_lags
+    slope_kernels = _metal_queries.slope_kernels
+    kernel_pair = _metal_queries.MpsScienceCommandQueries._kernel_pair
+    upload = _metal_queries.MpsScienceCommandQueries._upload
 
     def track_cross_moments(
         pupil, pairs, source, basis, covariance, cross, *, cross_pairs=None
@@ -673,7 +667,7 @@ def test_metal_residual_lags(
         pairs, cross_pairs, sampled = probe_samples[-1]
         np.testing.assert_array_equal(sampled[cross_pairs], cross[pairs])
         mps_cross.append(cross)
-        residual = _ho_optics.ResidualCovariance(
+        residual = _optics.ResidualCovariance(
             optics.pupil,
             source,
             optics.basis.cpu().numpy(),
@@ -681,7 +675,7 @@ def test_metal_residual_lags(
             cross,
             dtype=np.float32,
         )
-        metal = _ho_metal._MpsResidualCovariance(
+        metal = _metal._MpsResidualCovariance(
             optics, source, command_covariance, source_command
         )
         scale = np.max(abs(residual.diagonal))
@@ -691,7 +685,7 @@ def test_metal_residual_lags(
             covariance_errors.append(
                 np.max(abs(block - device_block.cpu().numpy())) / scale
             )
-        cpu = _ho_optics.coherence_lags(optics.pupil, residual, optics.field)
+        cpu = _optics.coherence_lags(optics.pupil, residual, optics.field)
         mps = integrate(optics, source, command_covariance, source_command)
         center = tuple(size // 2 for size in cpu.shape)
         assert mps[center] == cpu[center]
@@ -702,11 +696,11 @@ def test_metal_residual_lags(
         lag_rms_errors.append(np.linalg.norm(mps - cpu) / np.linalg.norm(cpu))
         return mps
 
-    monkeypatch.setattr(_ho_metal.MpsPupilOptics, "coherence_lags", compare_lags)
-    monkeypatch.setattr(_ho_common, "phase_pairs_need_float64", track_cross_moments)
-    monkeypatch.setattr(_ho_metal_queries, "slope_kernels", track_slope_kernels)
+    monkeypatch.setattr(_metal.MpsPupilOptics, "coherence_lags", compare_lags)
+    monkeypatch.setattr(_model, "phase_pairs_need_float64", track_cross_moments)
+    monkeypatch.setattr(_metal_queries, "slope_kernels", track_slope_kernels)
     monkeypatch.setattr(
-        _ho_metal_queries.MpsScienceCommandQueries, "_kernel_pair", check_kernel_budget
+        _metal_queries.MpsScienceCommandQueries, "_kernel_pair", check_kernel_budget
     )
     model = HoPsfModel(backend="mps")
     assert model.precision == "float32"
@@ -741,31 +735,29 @@ def test_metal_residual_lags(
 
 
 def test_metal_weak_coherence_and_invalid_variance(mps_device):
-    pupil = _ho_optics.OpticalPupil(np.ones((4, 4)), 4, 4, 4, "none")
+    pupil = _optics.OpticalPupil(np.ones((4, 4)), 4, 4, 4, "none")
     count = len(pupil.x)
     zero_lags = np.zeros((4, 4))
     stationary = (zero_lags.copy(), np.empty((0, count)), np.empty((0, 0)))
     stationary[0][0, 0] = 1e-9
     basis = np.zeros((count, 1))
     covariance = np.zeros((1, 1))
-    optics = _ho_metal.MpsPupilOptics(pupil, basis, None)
+    optics = _metal.MpsPupilOptics(pupil, basis, None)
     cross = optics.to_device(basis)
     static = optics.coherence_lags((zero_lags, *stationary[1:]), covariance, cross)
-    residual = _ho_optics.ResidualCovariance(
+    residual = _optics.ResidualCovariance(
         pupil, stationary, basis, covariance, basis, dtype=np.float32
     )
-    cpu = _ho_optics.coherence_lags(pupil, residual)
+    cpu = _optics.coherence_lags(pupil, residual)
     mps = optics.coherence_lags(stationary, covariance, cross)
     assert np.max(abs(cpu - static)) > 1e-9
     np.testing.assert_allclose(mps, cpu, rtol=0, atol=1e-13)
 
     stationary[0][0, 0] = -1e-3
-    with pytest.raises(_ho_optics.InvalidCovarianceOptics, match="negative difference"):
+    with pytest.raises(_optics.InvalidCovarianceOptics, match="negative difference"):
         optics.coherence_lags(stationary, covariance, cross)
     stationary[0][0, 0] = np.nan
-    with pytest.raises(
-        _ho_optics.InvalidCovarianceOptics, match="nonfinite difference"
-    ):
+    with pytest.raises(_optics.InvalidCovarianceOptics, match="nonfinite difference"):
         optics.coherence_lags(stationary, covariance, cross)
 
 

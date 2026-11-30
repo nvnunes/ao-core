@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from functools import cached_property
 
@@ -9,21 +10,21 @@ import numpy as np
 from astropy import units as u
 from scipy import ndimage
 
-from ._ho_reconstruction import (
+from .._units import _PhysicalRecord, _quantity
+from ..config import (
+    DeformableMirrorConfig,
+    LensletConfig,
+    Pupil,
+    SourceConfig,
+    TelescopeConfig,
+)
+from ._reconstruction import (
     _command_tilt,
     footprint_shift,
     gaussian_basis,
     gaussian_slopes,
     lenslet_gradient,
     mirror_phase_fit,
-)
-from ._units import _PhysicalRecord, _quantity
-from .config import (
-    DeformableMirrorConfig,
-    LensletConfig,
-    Pupil,
-    SourceConfig,
-    TelescopeConfig,
 )
 
 
@@ -144,7 +145,7 @@ class Lenslets:
 
 
 @dataclass(frozen=True, eq=False)
-class PreparedSensing:
+class PreparedWfs:
     """Resolved sensing geometry and finite-cell Fourier response."""
 
     _lenslets: Lenslets
@@ -193,7 +194,22 @@ class PreparedSensing:
         )
 
 
-class ShackHartmannSensing:
+class BaseWfs(ABC):
+    """Wavefront sensor component."""
+
+    @abstractmethod
+    def prepare(
+        self,
+        *,
+        pupil: Pupil,
+        telescope: TelescopeConfig,
+        guides: SourceConfig,
+        lenslets: LensletConfig,
+    ) -> PreparedWfs:
+        """Resolve a WFS response for the specified pupil and guide geometry."""
+
+
+class ShackHartmannWfs(BaseWfs):
     """Noise-free sensing with a common pitch for square lenslets."""
 
     def prepare(
@@ -203,7 +219,7 @@ class ShackHartmannSensing:
         telescope: TelescopeConfig,
         guides: SourceConfig,
         lenslets: LensletConfig,
-    ) -> PreparedSensing:
+    ) -> PreparedWfs:
         """Resolve valid lenslet centres from the pupil and nominal geometry."""
         if guides is None or any(
             value is None
@@ -248,7 +264,7 @@ class ShackHartmannSensing:
             raise ValueError("The illuminated pupil contains no valid lenslets")
         angle = telescope.zenith_angle
         airmass = 1.0 if angle is None else 1 / np.cos(angle.to_value(u.rad))
-        return PreparedSensing(
+        return PreparedWfs(
             Lenslets(
                 pitch,
                 count,
@@ -338,8 +354,11 @@ class PreparedDm(_PhysicalRecord):
             points.to_value(u.m), self.actuator_positions.value, self._width
         )
 
-    def slope_response(self, sensing: PreparedSensing) -> np.ndarray:
-        """Return the (slope, actuator) interaction matrix in inverse metres."""
+    def slope_response(self, sensing: PreparedWfs) -> np.ndarray:
+        """Return the interaction matrix in inverse metres.
+
+        Rows follow `sensing.layout` and columns follow `actuator_positions`.
+        """
         lenslets = sensing._lenslets
         return gaussian_slopes(
             lenslets.cells,
@@ -393,7 +412,21 @@ class PreparedDm(_PhysicalRecord):
         )
 
 
-class GaussianDm:
+class BaseDm(ABC):
+    """Deformable mirror component."""
+
+    @abstractmethod
+    def prepare(
+        self,
+        *,
+        config: DeformableMirrorConfig,
+        pupil: Pupil,
+        geometry: MirrorGeometry | None = None,
+    ) -> PreparedDm:
+        """Resolve a DM response for the specified pupil and actuator geometry."""
+
+
+class GaussianDm(BaseDm):
     """A Gaussian influence at each active ground-layer actuator.
 
     See [Berdeu et al. (2023)](https://arxiv.org/abs/2306.10803) for more detail

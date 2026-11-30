@@ -85,26 +85,30 @@ See the [PSF measurement reference](stats.md) for the `ao_core.stats` API.
 ::: ao_core.models.ho
     options:
       members:
+        - AtmosphericPhaseModel
+        - BaseController
+        - BaseDm
+        - BaseReconstructor
+        - BaseWfs
+        - ChromaticPhaseModel
         - CommandLayout
-        - DelayedResidualControl
+        - DelayedResidualController
         - DelayedResidualResponse
         - GaussianDm
-        - HoPsfComponents
         - HoPsfConfiguration
         - HoPsfModel
         - HoPsfPrediction
         - HoPsfRequest
-        - HoPsfStage
         - LayerSlopeResponse
         - MatrixReconstructor
         - MirrorGeometry
         - PhaseFitReconstructor
+        - PreparedController
         - PreparedDm
         - PreparedReconstructor
-        - PreparedSensing
-        - ProjectedPolc
-        - Reconstructor
-        - ShackHartmannSensing
+        - PreparedWfs
+        - ProjectedPolcController
+        - ShackHartmannWfs
         - SlopeLayout
         - SlopePrior
         - decode_ho_psf

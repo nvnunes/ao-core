@@ -172,44 +172,57 @@ Metal through pupil integration, with only the sampled rows copied for
 the CPU precision check. The CPU also handles spline preparation,
 reconstruction, float64 recomputation, and the final detector transform.
 
-Both `ao_core.models.ho` and `ao_core.models.ho_psf` expose the high-order
-model API. These imports return the same model and request classes.
+Import the high-order model and its components from `ao_core.models.ho`.
+`HoPsfModel` calculates the corrected residual phase covariance and forms
+the detector image from it. `AtmosphericPhaseModel` supplies the uncorrected
+layer spectra and the high-frequency atmospheric tail. `ChromaticPhaseModel`
+supplies differential refraction and correction chromatism.
 
 ### Assemble the High-Order Components
 
-Pass `components` to `HoPsfModel` to select the sensing, mirror,
-reconstruction, and control calculations. The request still carries the
-resolved physical inputs, including loop timing and mirror calibration.
-The following assembly selects the defaults for a common DM and a science DM.
-For common-only correction, omit `science_stage` and configure one DM.
+Pass `HoPsfModel.Components` to select the WFS and correction stages.
+Each `HoPsfModel.Stage` groups a DM, reconstructor, and controller. The
+request supplies the physical inputs, including the atmosphere, loop timing,
+and mirror calibration. This example selects the defaults for a common DM and
+a science DM. For common-only correction, omit `science_stage` and configure
+one DM.
+
+The common stage uses `ProjectedPolcController`. The science stage uses
+`DelayedResidualController` on the common loop clock. The component base
+classes each bind the selected calculation to the request through `prepare()`.
+
+| Component | Prepared response |
+| --- | --- |
+| `BaseWfs` | `PreparedWfs` defines the slope layout and layer response. |
+| `BaseDm` | `PreparedDm` defines the actuator layout and response. |
+| `BaseReconstructor` | `PreparedReconstructor` supplies the actuator-by-slope mapping. |
+| `BaseController` | `PreparedController` supplies the temporal transfer. |
 
 ```python
 from dataclasses import replace
 
 from ao_core.models.ho import (
-    DelayedResidualControl,
+    DelayedResidualController,
     GaussianDm,
-    HoPsfComponents,
     HoPsfModel,
     HoPsfRequest,
-    HoPsfStage,
     MatrixReconstructor,
     PhaseFitReconstructor,
-    ProjectedPolc,
-    ShackHartmannSensing,
+    ProjectedPolcController,
+    ShackHartmannWfs,
 )
 
-components = HoPsfComponents(
-    sensing=ShackHartmannSensing(),
-    common_stage=HoPsfStage(
+components = HoPsfModel.Components(
+    wfs=ShackHartmannWfs(),
+    common_stage=HoPsfModel.Stage(
         dm=GaussianDm(),
         reconstructor=PhaseFitReconstructor(),
-        control=ProjectedPolc(),
+        control=ProjectedPolcController(),
     ),
-    science_stage=HoPsfStage(
+    science_stage=HoPsfModel.Stage(
         dm=GaussianDm(),
         reconstructor=PhaseFitReconstructor(),
-        control=DelayedResidualControl(),
+        control=DelayedResidualController(),
     ),
 )
 request = HoPsfRequest(config=config)

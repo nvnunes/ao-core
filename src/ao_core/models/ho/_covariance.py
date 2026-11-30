@@ -11,7 +11,7 @@ closed-loop residual phase statistics.
 import numpy as np
 from scipy import ndimage
 
-from ._ho_reconstruction import (
+from ._reconstruction import (
     CovarianceQueries,
     covariance_kernel,
     fourier_sum,

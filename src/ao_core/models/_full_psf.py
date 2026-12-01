@@ -6,7 +6,11 @@ import numpy as np
 from astropy import units as u
 
 from ._units import _quantity
-from .lo import LowOrderDistribution, NumericalLowOrderDistribution
+from .lo import (
+    FourierCentroidErrorDistribution,
+    LowOrderDistribution,
+    NumericalLowOrderDistribution,
+)
 from .optics import (
     apply_finite_fov_otfs,
     covariance_matched_displacement_otfs,
@@ -22,7 +26,9 @@ class FullPsfModel:
         *,
         ho_psfs: np.ndarray,
         pixel_scale: u.Quantity,
-        displacement_distribution: LowOrderDistribution | NumericalLowOrderDistribution,
+        displacement_distribution: (
+            LowOrderDistribution | NumericalLowOrderDistribution | FourierCentroidErrorDistribution
+        ),
     ) -> np.ndarray:
         """Return one blurred PSF per input image in the distribution precision.
 
@@ -33,15 +39,16 @@ class FullPsfModel:
         PSFs untouched.
         """
         distribution = displacement_distribution
-        if not isinstance(distribution, (LowOrderDistribution, NumericalLowOrderDistribution)):
+        numerical = (NumericalLowOrderDistribution, FourierCentroidErrorDistribution)
+        if not isinstance(distribution, (LowOrderDistribution, *numerical)):
             raise TypeError("Supply a low-order displacement distribution.")
         psfs = np.array(ho_psfs, dtype=distribution.dtype, copy=True)
         if psfs.ndim != 3 or any(size == 0 for size in psfs.shape):
             raise ValueError("ho_psfs must have nonempty (science, rows, columns) axes.")
-        if isinstance(distribution, NumericalLowOrderDistribution):
+        if isinstance(distribution, numerical):
             if psfs.shape[1] != psfs.shape[2]:
                 raise ValueError("Numerical displacement rendering requires square PSFs.")
-            _apply_numerical_displacements(psfs, distribution, pixel_scale)
+            _apply_numerical_blur(psfs, distribution, pixel_scale)
         else:
             _apply_displacement_mixture(psfs, distribution, pixel_scale, psfs.dtype)
         return psfs
@@ -75,16 +82,19 @@ def _apply_displacement_mixture(
     apply_finite_fov_otfs(psfs, otfs)
 
 
-def _apply_numerical_displacements(psfs, distribution, pixel_scale):
-    """Render the reference covariance-matched noise OTF on the science grid."""
+def _apply_numerical_blur(psfs, distribution, pixel_scale):
+    """Multiply the covariance-matched noise and noiseless Gaussian OTFs."""
     side = 2 * psfs.shape[-1]
     pixel = float(_quantity(pixel_scale, u.mas, "pixel_scale", 0).value)
-    noise_otf, _ = covariance_matched_displacement_otfs(
-        distribution.noise_displacements.to_value(u.mas),
-        distribution.noise_covariance.to_value(u.mas**2),
-        pixel,
-        side,
-    )
+    if isinstance(distribution, FourierCentroidErrorDistribution):
+        noise_otf = distribution.noise_otf(side=side, pixel_scale=pixel_scale)
+    else:
+        noise_otf, _ = covariance_matched_displacement_otfs(
+            distribution.noise_displacements.to_value(u.mas),
+            distribution.noise_covariance.to_value(u.mas**2),
+            pixel,
+            side,
+        )
     otfs = np.stack(
         [
             image_plane_gaussian_otf(covariance / pixel**2, (side, side), dtype=psfs.dtype)

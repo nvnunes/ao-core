@@ -385,12 +385,19 @@ To average a supplied lag covariance over independent realizations, use
 
 ## Closed-Loop Low-Order Blur
 
-Use `GaussianBlurModel`, `DualGaussianBlurModel` or `NumericalBlurModel`
-from `ao_core.models.lo`. All three use the same tip–tilt reconstructor,
-feedback and residual covariance calculation. Single Gaussian uses the total
-covariance. Dual Gaussian takes the component weights and noise scales.
-Numerical Noise takes a sampler for the per-star centroid errors and a
-retained frame count.
+The blur models in `ao_core.models.lo` share the tip–tilt reconstructor,
+feedback and residual covariance calculation.
+
+- `GaussianBlurModel` uses the total covariance.
+- `DualGaussianBlurModel` takes the component weights and noise scales.
+- `NumericalBlurModel` takes a sampler for the per-star centroid errors and a
+  retained frame count.
+- `FourierCentroidErrorBlurModel` takes one `CentroidErrorFourierTable` per
+  guide star, in reconstructor order. It propagates the joint centroid-error
+  distributions through the solved loop and matches the command-noise
+  covariance. `FullPsfModel.apply_blur()` evaluates the resulting noise OTF
+  on the science FFT grid. Build a table from paired angular errors with
+  `CentroidErrorFourierTable.from_samples()`.
 
 Call `solve_control()` with the controller, sensing gains and reconstructor
 covariance record. For one NGS, supply `reconstructor_covariances=None`.

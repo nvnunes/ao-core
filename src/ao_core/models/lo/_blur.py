@@ -29,6 +29,12 @@ from ._distribution import (
     _readonly_array,
     _validate_mixture_weights,
 )
+from ._fourier_centroid_error import (
+    CentroidErrorFourierTable,
+    FourierCentroidErrorDistribution,
+    _matched_responses,
+    _noise_covariance,
+)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -155,7 +161,9 @@ class LoBlurModel(ABC):
 
         terms: TiltCommandCovariances
         residual_covariance: TiltResidualCovariances
-        displacement_distribution: LowOrderDistribution | NumericalLowOrderDistribution
+        displacement_distribution: (
+            LowOrderDistribution | NumericalLowOrderDistribution | FourierCentroidErrorDistribution
+        )
 
     def compute_blur(
         self,
@@ -185,7 +193,7 @@ class LoBlurModel(ABC):
     @abstractmethod
     def displacement_distribution(
         self, control: TipTiltControl, noiseless: u.Quantity, command_noise: u.Quantity
-    ) -> LowOrderDistribution | NumericalLowOrderDistribution:
+    ) -> LowOrderDistribution | NumericalLowOrderDistribution | FourierCentroidErrorDistribution:
         """Form the blur from a solved or restored loop.
 
         Supply noiseless (science, 2, 2) and command-noise (2, 2)
@@ -292,6 +300,41 @@ class NumericalBlurModel(LoBlurModel):
             noiseless_covariance=noiseless,
             noise_displacements=displacements * u.mas,
             noise_covariance=command_noise,
+            dtype=self.dtype,
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class FourierCentroidErrorBlurModel(LoBlurModel):
+    """Propagate the joint centroid-error distributions through the solved loop.
+
+    Attributes:
+        tables: Fourier tables of centred, independent centroid errors, one per
+            guide star in reconstructor order. The science FFT grid is supplied
+            when the distribution is rendered.
+    """
+
+    tables: tuple[CentroidErrorFourierTable, ...]
+
+    def __post_init__(self):
+        super().__post_init__()
+        tables = tuple(self.tables)
+        if not tables or not all(isinstance(table, CentroidErrorFourierTable) for table in tables):
+            raise TypeError("Supply one CentroidErrorFourierTable per guide star.")
+        object.__setattr__(self, "tables", tables)
+
+    def displacement_distribution(
+        self, control, noiseless, command_noise,
+    ) -> FourierCentroidErrorDistribution:
+        """Form the noise law from the actual loop and target covariance in mas²."""
+        if len(self.tables) != len(control.reconstructor_blocks):
+            raise ValueError("Supply one centroid-error Fourier table per reconstructor block.")
+        target = _noise_covariance(command_noise, "command_noise")
+        return FourierCentroidErrorDistribution(
+            noiseless_covariance=noiseless,
+            noise_covariance=target,
+            tables=self.tables,
+            responses=_matched_responses(control, self.tables, target.value),
             dtype=self.dtype,
         )
 

@@ -5,14 +5,19 @@ from dataclasses import replace
 import numpy as np
 import pytest
 from astropy import units as u
+from scipy.ndimage import spline_filter
 
+from ao_core.models import FullPsfModel
 from ao_core.models.control import FixedGainIntegrator, TipTiltControl
 from ao_core.models.lo import (
+    CentroidErrorFourierTable,
     DualGaussianBlurModel,
+    FourierCentroidErrorBlurModel,
     GaussianBlurModel,
     LoBlurModel,
     NumericalBlurModel,
 )
+from ao_core.models.optics import apply_finite_fov_otfs
 
 
 def test_rectangular_covariance_blocks_require_the_documented_axis_order():
@@ -64,3 +69,66 @@ def test_numerical_blur_rejects_broadcasting_one_history_across_frames():
 def test_dual_gaussian_checks_weights_at_construction():
     with pytest.raises(ValueError, match="positive mixture weights must sum to one"):
         DualGaussianBlurModel(weights=(-1, 2), noise_scales=(1, 1))
+
+
+def test_fourier_centroid_error_blur_preserves_joint_shift_and_sign():
+    errors = np.array([[1.5, 0.5], [-0.5, 1.5], [-1.0, -2.0]])
+    errors -= errors.mean(axis=0)
+    covariance = errors.T @ errors / len(errors)
+
+    def characteristic(frequency, displacements):
+        fx, fy = np.meshgrid(frequency, frequency)
+        phase = fx[..., None] * displacements[:, 0] + fy[..., None] * displacements[:, 1]
+        return np.exp(-2j * np.pi * phase).mean(axis=-1)
+
+    spacing = 0.001
+    samples = characteristic(np.arange(-120, 121) * spacing, errors)
+    table = CentroidErrorFourierTable(
+        coefficients=spline_filter(samples, output=np.complex128),
+        covariance=covariance * u.mas**2,
+        frequency_spacing=spacing / u.mas,
+        frequency_band=0.11 / u.mas,
+    )
+    model = FourierCentroidErrorBlurModel(tables=(table,), dtype=np.float64)
+    control = model.solve_control(
+        controller=FixedGainIntegrator(gain=1, delay=1, frame_rate=500 * u.Hz),
+        sensing_gains=[1] * u.one,
+        reconstructor_covariances=None,
+    )
+    scale = 1.2
+    target = covariance * scale**2 * u.mas**2
+    distribution = model.displacement_distribution(
+        control, np.zeros((1, 2, 2)) * u.mas**2, target,
+    )
+    np.testing.assert_array_equal(distribution.covariance[0].value, target.value)
+    pixel_scale = 6 * u.mas
+    fft_side = 32
+    expected_otf = characteristic(np.fft.fftfreq(fft_side, d=6), -scale * errors)
+    np.testing.assert_allclose(
+        distribution.noise_otf(side=fft_side, pixel_scale=pixel_scale),
+        expected_otf, atol=1e-8, rtol=0,
+    )
+    ho_psfs = np.zeros((1, 16, 16))
+    ho_psfs[0, 8, 8] = 1
+    expected_psfs = ho_psfs.copy()
+    apply_finite_fov_otfs(expected_psfs, expected_otf[None])
+    np.testing.assert_allclose(
+        FullPsfModel.apply_blur(
+            ho_psfs=ho_psfs,
+            pixel_scale=pixel_scale,
+            displacement_distribution=distribution,
+        ),
+        expected_psfs, atol=1e-8, rtol=0,
+    )
+    with pytest.raises(ValueError, match="frequency query exceeds the table band"):
+        distribution.noise_otf(side=fft_side, pixel_scale=2 * u.mas)
+
+
+def test_centroid_fourier_table_from_samples_centres_paired_errors():
+    errors = np.array([[1.25, 0.5], [0.5, 1.25], [-1.75, -1.75]])
+    options = {"fft_side": 128, "frequency_band": 0.025 / u.mas}
+    table = CentroidErrorFourierTable.from_samples(errors * u.mas, **options)
+    shifted = CentroidErrorFourierTable.from_samples((errors + (2, 10)) * u.mas, **options)
+    np.testing.assert_array_equal(table.coefficients, shifted.coefficients)
+    np.testing.assert_allclose(table.covariance.value, np.cov(errors.T, bias=True))
+    assert table.frequency_spacing == (1 / 160) / u.mas

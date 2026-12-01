@@ -122,7 +122,10 @@ See the [PSF measurement reference](stats.md) for the `ao_core.stats` API.
     options:
       members:
         - AtmosphericTiltCovarianceModel
+        - CentroidErrorFourierTable
         - DualGaussianBlurModel
+        - FourierCentroidErrorBlurModel
+        - FourierCentroidErrorDistribution
         - GaussianBlurModel
         - LoBlurModel
         - LowOrderDistribution

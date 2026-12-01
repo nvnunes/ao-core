@@ -9,6 +9,7 @@ from astropy import units as u
 
 from ao_core.stats import compute_psf_stats
 
+from .._sensor import _measure_centroid_response
 from ..config import DetectorConfig
 from ..sensing import (
     DirectCentroid,
@@ -171,26 +172,22 @@ class NgsSensingModel:
         )
         if table is None:
             table = self.prepare_centroid_table(photons)
-        flux = spot.flux(offsets * u.mas)
-        moments = table.calculate(flux)
-        gain = float(np.sum(moments["mean"].value * offsets) / np.sum(offsets**2))
-        variance = float(
-            np.trace(moments["covariance"].value, axis1=-2, axis2=-1).mean() / 2
-        )
-        fractions = spot.flux([[0.0, 0.0]] * u.mas).value[0] / photons
         derivatives = optical.response.image_derivatives(
             image,
             self._kernels,
             pixel_scale=pixel * u.mas / u.pix,
             optical_pixel_scale=optical.fine_pixel_scale * u.mas / u.pix,
         )
-        integrated = np.stack(
-            [spot.derivative_flux(d).value[0] / photons for d in derivatives], axis=-1
+        measured = _measure_centroid_response(
+            spot, offsets, derivatives, table._calculate_counts
         )
-        zero = table.calculate(photons * fractions[None] * u.photon, jacobian=True)
-        response = np.einsum(
-            "ja,jm->am", zero["jacobian"].value[0], photons * integrated
+        means = measured.offset_moments["mean"]
+        gain = float(np.sum(means * offsets) / np.sum(offsets**2))
+        variance = float(
+            np.trace(measured.offset_moments["covariance"], axis1=-2, axis2=-1).mean()
+            / 2
         )
+        response = measured.mode_response
         coma_response = np.array(
             [np.trace(response[:, 2 * n : 2 * n + 2]) / 2 for n in range(3)]
         )
@@ -199,8 +196,8 @@ class NgsSensingModel:
             gain,
             variance,
             coma_response,
-            flux.value / photons,
-            moments["mean"].value,
+            measured.counts / photons,
+            means,
             table.coordinates,
         )
 

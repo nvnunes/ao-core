@@ -6,6 +6,7 @@ import numpy as np
 from astropy import units as u
 
 from .config import Configuration
+from .control import tip_tilt_feedback
 from .ho._modal import ModalHoCorrection, _frame_delay, _required
 from .pupil import ModalPupil
 from .reconstruction import lo_reconstructor
@@ -142,7 +143,11 @@ class FieldCovariance(ModalHoCorrection):
             raise ValueError("Require per-NGS 2x2 sensing gains and 2xHO responses")
         if not np.isfinite(gains).all() or not np.isfinite(ho_response).all():
             raise ValueError("Sensing response must be finite")
-        tilt_feedback = tilt_reconstructor @ gains.reshape(-1, 2)
+        tilt_feedback = (
+            np.zeros((2, 2))
+            if common_only
+            else tip_tilt_feedback(tilt_reconstructor, gains)
+        )
         self.tilt_reconstructor = tilt_reconstructor
         self.tilt_feedback = tilt_feedback
         self.lo = np.zeros((2, len(frequencies)), complex)

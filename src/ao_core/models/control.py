@@ -353,17 +353,21 @@ def _tip_tilt_blocks(reconstructor: NDArray) -> NDArray:
 def tip_tilt_feedback(reconstructor: NDArray, sensing_gains: NDArray) -> NDArray:
     """Build the two-axis feedback matrix from the gain-weighted reconstructor.
 
-    Pass numerical dimensionless weights with shape (2, 2*N) and interleaved
-    NGS x/y inputs, and one numerical dimensionless tilt gain per star. Use
-    float32 or float64 arrays. Integer inputs are promoted to float64.
-    Convert quantities to their numerical values before calling. The result
-    uses x/y order on both axes.
+    Pass numerical dimensionless weights with shape (2, 2*N) and
+    interleaved x/y inputs. Supply scalar gains with shape (N,) or
+    x/y gain matrices with shape (N, 2, 2), both in NGS order.
+    Use float32 or float64 arrays. Integer inputs are promoted to float64.
+    Convert quantities to their numerical values before calling.
+    The result uses x/y order on both axes.
     """
     blocks = _tip_tilt_blocks(reconstructor)
     gains = _real_array(sensing_gains, "sensing_gains")
-    if gains.shape != (len(blocks),):
-        raise ValueError("sensing_gains must give one gain per NGS")
-    return np.einsum("g,gab->ab", gains, blocks)
+    if gains.shape == (len(blocks),):
+        return np.einsum("g,gab->ab", gains, blocks)
+    if gains.shape == (len(blocks), 2, 2):
+        weights = blocks.transpose(1, 0, 2).reshape(2, -1)
+        return weights @ gains.reshape(-1, 2)
+    raise ValueError("sensing_gains must give one scalar or 2-by-2 gain per NGS")
 
 
 def reconstructed_noise_covariance(

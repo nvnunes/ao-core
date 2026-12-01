@@ -32,9 +32,7 @@ fractions: multiply those values by photons per frame once. `PixelSpot.flux`
 and `PixelSpot.derivative_flux` already return photon counts for the photon
 expectation supplied to the spot; pass those counts directly.
 Evaluate `DirectCentroid.calculate(..., jacobian=True)` at those expected
-counts and contract its Jacobian with the photon-count derivatives. The sampling uncertainty model
-uses `sensor_response` with image-grid derivatives. It integrates those
-derivatives over the detector before applying the centroid Jacobian.
+counts and contract its Jacobian with the photon-count derivatives.
 
 ```python
 import numpy as np
@@ -51,6 +49,16 @@ calibration = np.eye(2) * 50 * u.mas / u.pix
 moments = DirectCentroid(200 * u.photon, calibration).calculate(flux, jacobian=True)
 ```
 
+CLTC and Sampling Uncertainty share the measurement of two-axis centroid
+gain, conditional detector noise, and the response to supplied optical
+modes. CLTC reduces these results to scalar gain and noise and three coma
+responses. Sampling Uncertainty retains both axes and its full modal
+response. It uses the bright-pixel approximation at 1,000 or more expected
+detector photons with 0.5-electron read noise and threshold. For a
+bright custom detector, direct integration can use the detected-flux
+interval when the half-line quadrature fails. The retry checks the
+integrated nonempty-read probability.
+
 `FixedGainIntegrator` evaluates delayed command propagation using the
 actual two-axis feedback matrix. `solve_lo_reconstructor` accepts
 atmospheric and design-noise covariances as angular-squared quantities. Single-star
@@ -59,8 +67,11 @@ direct solve or an explicit SVD cutoff. These operations default to
 float64 and support explicit float32.
 
 `TipTiltControl` combines the solved reconstructor and NGS sensing gains
-with a `FixedGainIntegrator`. Its scalar feedback describes signal filtering,
-and `command_noise_covariance` propagates noise through the actual feedback.
+with a `FixedGainIntegrator`. Its scalar feedback describes signal filtering.
+The shared `tip_tilt_feedback` function forms the actual matrix from scalar
+or two-axis gains. CLTC uses it for stationary command-noise covariance,
+and Sampling Uncertainty uses the same stationary solve and propagates
+the covariance through positive frame lags.
 `assemble_tilt_residual_covariances` combines the supplied angular command
 and cross-covariance terms with that command noise. Applications evaluate
 those inputs and use the resulting residual covariances.

@@ -226,6 +226,16 @@ def test_tip_tilt_control_uses_actual_feedback_for_noise(dtype):
     assert covariance.dtype == dtype
     assert covariance.unit == u.mas**2
     np.testing.assert_allclose(covariance.value, expected.value, rtol=2e-6)
+    matrix_gains = np.array([1.0, 0.5], dtype=dtype)[:, None, None] * np.eye(
+        2, dtype=dtype
+    )
+    sampling_feedback = tip_tilt_feedback(weights, matrix_gains)
+    np.testing.assert_array_equal(sampling_feedback, control.feedback)
+    noise_lags = integrator_noise_lags(
+        sampling_feedback, innovation, integrator.gain, integrator.delay, 4, dtype=dtype
+    )
+    atol = 4 * np.finfo(dtype).eps * np.max(np.abs(covariance.value))
+    np.testing.assert_allclose(noise_lags[0], covariance.value, rtol=2e-6, atol=atol)
     for values in (
         control.feedback,
         control.reconstructor_blocks,
@@ -236,6 +246,13 @@ def test_tip_tilt_control_uses_actual_feedback_for_noise(dtype):
         control.command_noise_covariance([1, -1] * u.mas**2)
     assert control.feedback is not control.feedback
     assert control.scalar_feedback.projectors is not control.scalar_feedback.projectors
+
+
+def test_two_axis_sensing_gains_use_interleaved_ngs_measurements():
+    weights = np.array([[0.7, 0.1, 0.3, -0.1], [0.05, 0.6, -0.05, 0.4]])
+    gains = np.array([[[0.8, 0.13], [0.09, 0.7]], [[0.7, -0.1], [0.02, 0.9]]])
+    expected = weights[:, :2] @ gains[0] + weights[:, 2:] @ gains[1]
+    np.testing.assert_allclose(tip_tilt_feedback(weights, gains), expected)
 
 
 def test_scalar_feedback_requires_two_real_rank_one_responses():
@@ -716,6 +733,56 @@ def test_common_ho_only_field_retains_uncorrected_tilt(
         zero_lag.ngs_ho_covariance(ref["theta"]),
         field.ngs_ho_covariance(ref["theta"]),
     )
+
+
+def test_bright_custom_detector_uses_direct_moments_when_half_line_underflows():
+    from ao_core.models._sensor import _CentroidMoments
+
+    flux = np.array(
+        [
+            [
+                2,
+                3,
+                5,
+                3,
+                2,
+                4,
+                29,
+                198,
+                27,
+                3,
+                5,
+                208,
+                3994,
+                208,
+                5,
+                3,
+                27,
+                198,
+                29,
+                4,
+                2,
+                3,
+                5,
+                3,
+                2,
+            ]
+        ],
+        dtype=float,
+    )
+    conversion = 100 * np.eye(2)
+    direct = DirectCentroid(
+        flux.max() * u.photon,
+        conversion * u.mas / u.pix,
+        threshold=1.25 * u.electron,
+        bright_quadrature="detected_flux",
+    ).calculate(flux * u.photon, jacobian=True, diagnostics=True)
+    moments = _CentroidMoments(conversion, threshold=1.25).calculate(
+        flux, jacobian=True
+    )
+    assert abs(moments["mass_error"][0]) < 1e-8
+    for name, expected in direct.items():
+        np.testing.assert_array_equal(moments[name], expected.value)
 
 
 def test_bright_clipped_detector_uses_exact_moments_and_empty_response_shape():

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from functools import lru_cache
 
 import numpy as np
@@ -31,8 +32,9 @@ class _CentroidMoments:
     Reuse Hybrid's exact Poisson/read-noise denominator for faint reads. For
     bright reads, evaluate Poisson generating functions in pixels with >=50
     expected photons, where clipping probability is negligible; evaluate the
-    remaining pixels with the same exact clipped-normal Poisson sums. The
-    finite bright integration interval is the Hybrid validation prescription.
+    remaining pixels with the same exact clipped-normal Poisson sums.
+    If the direct half-line integral fails for a bright custom detector,
+    retry direct integration over the detected-flux interval and check its mass.
     """
 
     def __init__(self, conversion, read_noise=0.5, threshold=0.5, nodes=128):
@@ -50,22 +52,38 @@ class _CentroidMoments:
             answer["jacobian"] = []
         for row in flux:
             if row.sum() < 1000 or (self.read_noise, self.threshold) != (0.5, 0.5):
-                # Bound the photon sum by the brightest pixel, not total light.
-                exact = DirectCentroid(
-                    float(row.max()) * u.photon,
-                    self.conversion * u.mas / u.pix,
-                    self.read_noise * u.electron,
-                    self.threshold * u.electron,
-                    self.nodes,
-                )
-                result = exact._calculate_counts(
-                    row[None], jacobian=jacobian, diagnostics=True
-                )
+                result = self._direct(row, jacobian=jacobian)
             else:
                 result = self._bright(row, jacobian=jacobian)
             for key, values in answer.items():
                 values.append(result[key][0])
         return {key: np.asarray(values) for key, values in answer.items()}
+
+    def _direct(self, flux, *, jacobian):
+        # Bound the photon sum by the brightest pixel, not total light.
+        inputs = (
+            float(flux.max()) * u.photon,
+            self.conversion * u.mas / u.pix,
+            self.read_noise * u.electron,
+            self.threshold * u.electron,
+            self.nodes,
+        )
+        detector = DirectCentroid(*inputs)
+        try:
+            return detector._calculate_counts(
+                flux[None], jacobian=jacobian, diagnostics=True
+            )
+        except FloatingPointError:
+            if flux.sum() < 1000:
+                raise
+            # A bright custom detector can underflow on the half-line.
+            detector = DirectCentroid(*inputs, bright_quadrature="detected_flux")
+            result = detector._calculate_counts(
+                flux[None], jacobian=jacobian, diagnostics=True
+            )
+            if not np.all(np.abs(result["mass_error"]) <= 1e-8):
+                raise
+            return result
 
     def _bright(self, flux, *, jacobian=False):
         points, weights = _legendre_nodes(self.nodes)
@@ -294,6 +312,40 @@ def diffraction_calibration(optical, pixel, pitch, *, propagation=None):
     }
 
 
+@dataclass(frozen=True)
+class _CentroidResponse:
+    gain: np.ndarray
+    covariance: np.ndarray
+    mode_response: np.ndarray
+    counts: np.ndarray
+    offset_moments: dict[str, np.ndarray]
+    center_mean: np.ndarray
+
+
+def _measure_centroid_response(spot, offsets, image_derivatives, calculate):
+    """Measure offset gains, conditional noise and centered optical response.
+
+    Offsets are in mas. The supplied evaluator consumes photon expectations
+    and returns angular centroid moments and, on request, their Jacobian.
+    Image derivatives use the same incident normalization as the spot.
+    """
+    counts = spot.flux(offsets * u.mas).value
+    moments = calculate(counts)
+    gain = np.linalg.lstsq(offsets, moments["mean"], rcond=None)[0].T
+    covariance = moments["covariance"].mean(0)
+    center_counts = spot.flux(np.zeros(2) * u.mas).value
+    derivatives = [spot.derivative_flux(mode).value[0] for mode in image_derivatives]
+    center = calculate(center_counts, jacobian=bool(derivatives))
+    response = (
+        (np.asarray(derivatives) @ center["jacobian"][0]).T
+        if derivatives
+        else np.empty((2, 0))
+    )
+    return _CentroidResponse(
+        gain, covariance, response, counts, moments, center["mean"][0]
+    )
+
+
 def sensor_response(
     image,
     derivatives,
@@ -345,24 +397,16 @@ def sensor_response(
         image, pixel * u.mas / u.pix, photons * u.photon, pitch * u.mas / u.pix
     )
     moments = _CentroidMoments(conversion, read_noise_e, threshold_e, nodes=nodes)
-    flux = spot.flux(offsets * u.mas).value
-    result = moments.calculate(flux)
-    gains = np.linalg.lstsq(offsets, result["mean"], rcond=None)[0].T
-    covariance = result["covariance"].mean(0)
-    zero = spot.flux(np.zeros(2) * u.mas).value
-    count_derivatives = [spot.derivative_flux(mode).value[0] for mode in derivatives]
-    centre = moments.calculate(zero, jacobian=bool(count_derivatives))
-    responses = (
-        (np.asarray(count_derivatives) @ centre["jacobian"][0]).T
-        if count_derivatives
-        else np.empty((2, 0))
-    )
+    measured = _measure_centroid_response(spot, offsets, derivatives, moments.calculate)
+    gains, covariance = measured.gain, measured.covariance
+    result = measured.offset_moments
+    flux = measured.counts
     if np.linalg.eigvalsh(covariance).min() <= 0 or not np.isfinite(gains).all():
         raise ValueError("Invalid PSF-driven sensor moments")
     return (
         gains,
         covariance,
-        responses,
+        measured.mode_response,
         {
             "gain": gains.tolist(),
             "runtime_covariance_mas2": covariance.tolist(),
@@ -371,7 +415,7 @@ def sensor_response(
                 float(flux.sum(1).min()),
                 float(flux.sum(1).max()),
             ],
-            "mean_center_mas": centre["mean"][0].tolist(),
+            "mean_center_mas": measured.center_mean.tolist(),
             "offsets_mas": offsets,
             "conditional_mean_mas": result["mean"],
             "conditional_covariance_mas2": result["covariance"],

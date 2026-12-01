@@ -38,7 +38,9 @@ Measured values from supplied PSFs come from `ao_core.stats`.
 and chromatic phase calculations. It passes `phase_residual=None` to image
 formation for diffraction, and factored residual covariance for corrected
 predictions. The covariance includes the common–science command cross term
-when both stages are active.
+when both stages are active. The analytical residual-coma calculation reuses
+the finite-aperture common-mirror preparation and projects the applied
+correction onto the requested coma modes.
 `ao_core.models.lo` provides analytical covariance and NGS sensing models
 and the closed-loop solve for Single Gaussian, Sampled Centroid Error and
 Fourier Centroid Error displacement distributions. Applications supply the physical inputs and evaluate the

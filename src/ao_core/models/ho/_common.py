@@ -2,11 +2,13 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 from astropy import units as u
 
+from ...io.ini import IniSource, read_ini_array
+from ..atmosphere import frozen_flow_frequency
 from ._atmosphere import (
     AtmosphericPhaseModel,
     PhaseGrid,
@@ -15,12 +17,15 @@ from ._atmosphere import (
 from ._components import (
     DelayedResidualController,
     DelayedResidualResponse,
+    PhaseFitReconstructor,
     PreparedReconstructor,
     ProjectedPolcController,
     SlopePrior,
     common_fit_target,
 )
-from ._responses import PreparedDm, PreparedWfs
+from ._covariance import _slope_response, sensor_mean_rows
+from ._optics import NATIVE_OPTICAL_SIDE
+from ._responses import GaussianDm, PreparedDm, PreparedWfs, ShackHartmannWfs
 
 
 @dataclass(frozen=True)
@@ -32,17 +37,61 @@ class _PreparedCorrection:
     common_rows: np.ndarray
     prior: SlopePrior
     common_control: ProjectedPolcController
-    science_dm: PreparedDm | None
-    science_reconstructor: PreparedReconstructor | None
-    residual_control: DelayedResidualResponse | None
+    science_dm: PreparedDm | None = None
+    science_reconstructor: PreparedReconstructor | None = None
+    residual_control: DelayedResidualResponse | None = None
 
     @property
     def gain(self):
         return 0.0 if self.residual_control is None else self.residual_control.gain
 
 
-def prepare_sensing(config, components):
-    return components.wfs.prepare(
+def read_ho_reconstruction_settings(ini_source: IniSource) -> tuple[float, float]:
+    """Read the common reconstructor's inversion floor and regularization.
+
+    Validate the finite Shack–Hartmann sensing assumptions. Absent numerical
+    settings use a relative floor of 1e-12 and zero estimator regularization.
+    """
+    parser = ini_source.parser
+    section = "sensor_HO"
+    wfs_type = parser.get(section, "WfsType", fallback="shack-hartmann").strip()
+    if wfs_type.strip("'\"").casefold() != "shack-hartmann":
+        raise NotImplementedError(
+            f"HO PSF prediction does not support {section}.WfsType={wfs_type}"
+        )
+    if not parser.getboolean(section, "RemoveMeanSlopes", fallback=True):
+        raise NotImplementedError(
+            "HO PSF prediction requires sensor_HO.RemoveMeanSlopes"
+        )
+    if parser.has_option(section, "NoiseVariance") and np.any(
+        read_ini_array(
+            parser[section], "NoiseVariance", label="sensor_HO.NoiseVariance"
+        )
+    ):
+        raise NotImplementedError(
+            "HO PSF prediction currently requires zero injected HO noise"
+        )
+    regularization_key = "ReconstructionRegularization"
+    if not parser.has_option(section, regularization_key):
+        regularization_key = "ReconstructionNoiseFraction"
+    return (
+        parser.getfloat(section, "TomographicRegularizationFloor", fallback=1e-12),
+        parser.getfloat(section, regularization_key, fallback=0.0),
+    )
+
+
+def default_common_components():
+    """Supply the common-mirror components shared by HO and LO prediction."""
+    return (
+        ShackHartmannWfs(),
+        GaussianDm(),
+        PhaseFitReconstructor(),
+        ProjectedPolcController(),
+    )
+
+
+def prepare_sensing(config, wfs):
+    return wfs.prepare(
         pupil=config.pupil,
         telescope=config.telescope,
         guides=config.high_order_sources,
@@ -97,13 +146,62 @@ def prepare_correction(
     if gain and science_stage is None:
         raise ValueError("An active residual high-order loop requires a science DM")
 
-    target = common_fit_target(common_stage.reconstructor, config.fitting)
-    sensing = prepare_sensing(config, components)
+    prepared = prepare_common_correction(
+        config,
+        period,
+        wavelength,
+        fft_side,
+        components.wfs,
+        common_stage.dm,
+        common_stage.reconstructor,
+        common_stage.control,
+        inversion_floor=config.inversion_floor,
+        estimator_regularization=config.estimator_regularization,
+        geometry=config.mirror_geometries[0] if config.mirror_geometries else None,
+        dtype=dtype,
+        residual=residual,
+    )
+    science_dm = science_reconstructor = None
+    if science_stage is not None and (gain or include_inactive_science):
+        science_dm = prepare_dm(config, science_stage, 1)
+        science_reconstructor = science_stage.reconstructor.prepare(
+            sensing=prepared.sensing, dm=science_dm, prior=prepared.prior
+        )
+    return replace(
+        prepared,
+        science_dm=science_dm,
+        science_reconstructor=science_reconstructor,
+        residual_control=residual,
+    )
 
-    common_response = common_stage.control.prepare(
+
+def prepare_common_correction(
+    config,
+    period,
+    wavelength,
+    fft_side,
+    wfs,
+    dm,
+    reconstructor,
+    control,
+    *,
+    inversion_floor,
+    estimator_regularization,
+    geometry=None,
+    dtype=np.float64,
+    residual=None,
+):
+    """Prepare the finite-aperture WFS, reconstructor and common mirror."""
+    common_interval = config.high_order_loop.frame_interval
+    target = common_fit_target(reconstructor, config.fitting)
+    sensing = prepare_sensing(config, wfs)
+
+    common_response = control.prepare(
         loop=config.high_order_loop, common_frame_interval=common_interval
     )
     lenslets = sensing._lenslets
+    if period is None:
+        period = 4 * config.telescope.diameter.to_value(u.m)
     grid, atmosphere_layers = AtmosphericPhaseModel.prepare(
         config, period, lenslets.pitch, lenslets.count, wavelength, fft_side
     )
@@ -119,7 +217,11 @@ def prepare_correction(
         frequencies,
     ) in atmosphere_layers:
         temporal = common_response.transfer(frequencies)
-        residual_shift = residual.shift(wind_speed, wind_direction) if gain else None
+        residual_shift = (
+            residual.shift(wind_speed, wind_direction)
+            if residual is not None and residual.gain
+            else None
+        )
         slopes = sensing.layer_response(layer_height=height, fx=fx, fy=fy)
         layers.append(
             PhaseLayer(
@@ -139,34 +241,95 @@ def prepare_correction(
         grid,
         layers,
         sensing,
-        config.inversion_floor,
-        config.estimator_regularization,
+        inversion_floor,
+        estimator_regularization,
         dtype,
     )
-    common_dm = prepare_dm(config, common_stage, 0)
-    common = common_stage.reconstructor.prepare(
-        sensing=sensing, dm=common_dm, prior=prior
+    common_dm = dm.prepare(
+        config=config.mirrors[0], pupil=config.pupil, geometry=geometry
     )
+    common = reconstructor.prepare(sensing=sensing, dm=common_dm, prior=prior)
     common_shape = (len(common_dm.actuator_positions), sensing._lenslets.slope_count)
     common_rows = common._common_matrix(target, common_shape)
-    science_dm = science_reconstructor = None
-    if science_stage is not None and (gain or include_inactive_science):
-        science_dm = prepare_dm(config, science_stage, 1)
-        science_reconstructor = science_stage.reconstructor.prepare(
-            sensing=sensing, dm=science_dm, prior=prior
-        )
     return _PreparedCorrection(
-        grid,
-        layers,
-        sensing,
-        common_dm,
-        common_rows,
-        prior,
-        common_stage.control,
-        science_dm,
-        science_reconstructor,
-        residual,
+        grid, layers, sensing, common_dm, common_rows, prior, control
     )
+
+
+def project_common_correction(
+    config,
+    coordinates,
+    modes,
+    kx,
+    ky,
+    period,
+    *,
+    inversion_floor,
+    estimator_regularization,
+):
+    """Project the applied common mirror onto pupil modes on a Fourier grid.
+
+    Coordinates are in metres; columns of modes contain the projection weights
+    in the caller's units per incident phase radian. The two frequency arrays
+    select points of a regular grid with spacing 1/period.
+    """
+    wavelength = config.atmosphere.reference_wavelength.to_value(u.m)
+    correction = prepare_common_correction(
+        config,
+        None,
+        wavelength,
+        NATIVE_OPTICAL_SIDE,
+        *default_common_components(),
+        inversion_floor=inversion_floor,
+        estimator_regularization=estimator_regularization,
+    )
+    projection = np.zeros(
+        (modes.shape[1], len(correction.common_dm.actuator_positions))
+    )
+    for start in range(0, len(coordinates), 4096):
+        part = slice(start, start + 4096)
+        phase = correction.common_dm.phase_response(coordinates[part] * u.m)
+        projection += modes[part].T @ phase
+
+    lenslets = correction.sensing._lenslets
+    weights = correction.common_rows
+    means, feedback_rows = sensor_mean_rows(
+        lenslets, correction.common_dm.slope_response(correction.sensing), weights
+    )
+    mode_rows = projection @ weights
+    rows = np.concatenate((means.T, feedback_rows, mode_rows))
+    feedback = feedback_rows @ means
+    mode_means = mode_rows @ means
+    channels = means.shape[1]
+
+    i, j = np.rint(kx * period).astype(int), np.rint(ky * period).astype(int)
+    half = 1 + max(np.max(np.abs(i)), np.max(np.abs(j)))
+    frequencies = np.arange(-half, half) / period
+    fx, fy = np.meshgrid(frequencies, frequencies, indexing="ij")
+    grid = replace(correction.grid, period=period, fx=fx, fy=fy)
+    loop = config.high_order_loop
+    control = correction.common_control
+    prepared = control.prepare(loop=loop, common_frame_interval=loop.frame_interval)
+    result = []
+    for layer in correction.layers:
+        slope = correction.sensing.layer_response(
+            layer_height=layer.height * u.m, fx=fx / u.m, fy=fy / u.m
+        )
+        transfer = prepared.transfer(
+            frozen_flow_frequency(kx, ky, layer.wind_speed, layer.wind_direction)
+        )
+        slopes = _slope_response(
+            rows, grid, replace(layer, gradient=slope.gradient), lenslets
+        )
+        slopes = slopes[:, i + half, j + half]
+        mean_modes, _ = control.sensor_mean_response(
+            transfer,
+            reduced_feedback=feedback,
+            atmospheric_means=slopes[:channels],
+            feedback_means=slopes[channels : 2 * channels],
+        )
+        result.append(transfer * slopes[2 * channels :] + mode_means @ mean_modes)
+    return result
 
 
 @contextmanager

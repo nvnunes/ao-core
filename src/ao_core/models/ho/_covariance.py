@@ -58,15 +58,21 @@ def add_slope_mean_cross(result, grid, layer, lenslets, weighted):
             result[first : first + samples] += values[:, x, y].T
 
 
+def sensor_mean_rows(lenslets, interaction, weights):
+    """Resolve the orthonormal sensor means and their mirror feedback rows."""
+    samples = len(lenslets.cells)
+    channels = 2 * len(lenslets.offsets)
+    means = np.kron(np.eye(channels), np.ones((samples, 1)) / np.sqrt(samples))
+    return means, (means.T @ interaction) @ weights
+
+
 def command_moments(
     grid, layers, lenslets, interaction, weights, measurement_covariance, control
 ):
     """Return applied covariance, mean-transfer modes and their command map."""
+    means, mean_feedback = sensor_mean_rows(lenslets, interaction, weights)
     samples = len(lenslets.cells)
-    channels = 2 * len(lenslets.offsets)
-    means = np.kron(np.eye(channels), np.ones((samples, 1)) / np.sqrt(samples))
-    # Form only the rows of H = sensor_mirror @ weights needed by the mean solve.
-    mean_feedback = (means.T @ interaction) @ weights
+    channels = means.shape[1]
     command_means = weights @ means
     feedback = mean_feedback @ means
     rows = np.concatenate((means.T, mean_feedback))

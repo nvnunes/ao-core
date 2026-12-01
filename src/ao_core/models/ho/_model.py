@@ -16,7 +16,7 @@ from ao_core.stats import PsfMetadata
 if TYPE_CHECKING:
     from torch import Tensor
 
-from ...io.ini import IniSource, read_ini_array
+from ...io.ini import IniSource
 from .._physical_config import _read_loop, _read_mirrors
 from .._units import _PhysicalRecord, _quantity
 from ..config import Configuration, LoopConfig
@@ -24,9 +24,11 @@ from ._atmosphere import AtmosphericPhaseModel, science_azimuths
 from ._chromatic import ChromaticPhaseModel
 from ._common import (
     _field_batches,
+    default_common_components,
     prepare_correction,
     prepare_dm,
     prepare_sensing,
+    read_ho_reconstruction_settings,
 )
 from ._components import (
     BaseController,
@@ -56,7 +58,6 @@ from ._responses import (
     CommandLayout,
     GaussianDm,
     MirrorGeometry,
-    ShackHartmannWfs,
     tangent_directions,
 )
 from ._static import (
@@ -200,25 +201,9 @@ def decode_ho_psf(ini_source: IniSource, config: Configuration) -> HoPsfConfigur
     """
     parser = ini_source.parser
     section = "sensor_HO"
-    wfs_type = parser.get(section, "WfsType", fallback="shack-hartmann").strip()
-    if wfs_type.strip("'\"").casefold() != "shack-hartmann":
-        raise NotImplementedError(
-            f"HO PSF prediction does not support {section}.WfsType={wfs_type}"
-        )
-    if not parser.getboolean(section, "RemoveMeanSlopes", fallback=True):
-        raise NotImplementedError(
-            "HO PSF prediction requires sensor_HO.RemoveMeanSlopes"
-        )
+    inversion_floor, regularization = read_ho_reconstruction_settings(ini_source)
     if parser.getfloat("telescope", "extraErrorNm", fallback=0) != 0:
         raise NotImplementedError("HO PSF prediction requires telescope.extraErrorNm=0")
-    if parser.has_option(section, "NoiseVariance") and np.any(
-        read_ini_array(
-            parser[section], "NoiseVariance", label="sensor_HO.NoiseVariance"
-        )
-    ):
-        raise NotImplementedError(
-            "HO PSF prediction currently requires zero injected HO noise"
-        )
     science_dms = _read_mirrors(parser, "DM_science")
     if science_dms:
         if len(science_dms) != 1 or len(config.mirrors) != 1:
@@ -229,17 +214,10 @@ def decode_ho_psf(ini_source: IniSource, config: Configuration) -> HoPsfConfigur
     tilt_removal = parser.get(section, "TipTiltRemoval", fallback="none").strip()
     if tilt_removal.startswith(("'", '"')) and tilt_removal.endswith(tilt_removal[0]):
         tilt_removal = tilt_removal[1:-1]
-    regularization_key = "ReconstructionRegularization"
-    if not parser.has_option(section, regularization_key):
-        regularization_key = "ReconstructionNoiseFraction"
     return HoPsfConfiguration.from_config(
         config,
-        inversion_floor=parser.getfloat(
-            section, "TomographicRegularizationFloor", fallback=1e-12
-        ),
-        estimator_regularization=parser.getfloat(
-            section, regularization_key, fallback=0.0
-        ),
+        inversion_floor=inversion_floor,
+        estimator_regularization=regularization,
         tilt_removal=tilt_removal,
         residual_high_order_loop=_read_loop(parser, "HO", "RTC_science"),
     )
@@ -402,12 +380,11 @@ class HoPsfModel:
                     "The science stage must match the configured science DM"
                 )
             return self._components
+        wfs, dm, reconstructor, control = default_common_components()
         return self.Components(
-            wfs=ShackHartmannWfs(),
+            wfs=wfs,
             common_stage=self.Stage(
-                dm=GaussianDm(),
-                reconstructor=PhaseFitReconstructor(),
-                control=ProjectedPolcController(),
+                dm=dm, reconstructor=reconstructor, control=control
             ),
             science_stage=self.Stage(
                 dm=GaussianDm(),
@@ -442,7 +419,7 @@ class HoPsfModel:
         )
         if selected is None:
             raise ValueError("The configuration has no science DM")
-        sensing = prepare_sensing(config, components)
+        sensing = prepare_sensing(config, components.wfs)
         dm = prepare_dm(config, selected, int(stage == "science"))
         return CommandLayout(
             actuator_positions=dm.actuator_positions, slopes=sensing.layout

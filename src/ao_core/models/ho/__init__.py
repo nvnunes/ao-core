@@ -2,6 +2,7 @@
 
 from ._atmosphere import AtmosphericPhaseModel
 from ._chromatic import ChromaticPhaseModel
+from ._common import read_ho_reconstruction_settings
 from ._components import (
     BaseController,
     BaseReconstructor,
@@ -62,4 +63,5 @@ __all__ = [
     "SlopeLayout",
     "SlopePrior",
     "decode_ho_psf",
+    "read_ho_reconstruction_settings",
 ]

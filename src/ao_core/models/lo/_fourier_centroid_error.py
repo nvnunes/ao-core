@@ -80,7 +80,8 @@ class CentroidErrorFourierTable(_PhysicalRecord):
 
     @classmethod
     def from_samples(
-        cls, centroid_errors: u.Quantity, *, fft_side: int, frequency_band: u.Quantity
+        cls, centroid_errors: u.Quantity, *, fft_side: int, frequency_band: u.Quantity,
+        frequency_spacing: u.Quantity | None = None,
     ) -> CentroidErrorFourierTable:
         """Build the Fourier table from paired x/y angular centroid errors.
 
@@ -89,6 +90,8 @@ class CentroidErrorFourierTable(_PhysicalRecord):
         grid and transformed by FFT. Retain the requested inverse-angular band
         plus the margin needed for cubic interpolation. Use a larger FFT side
         if the requested band does not fit within the sampled frequencies.
+        Supply frequency_spacing in inverse angular units for a common fixed
+        grid across samples. The empirical histogram is periodic on this grid.
         """
         errors = _quantity(centroid_errors, u.mas, "centroid_errors", ndim=2).value
         if errors.shape[1] != 2 or len(errors) < 3:
@@ -102,6 +105,11 @@ class CentroidErrorFourierTable(_PhysicalRecord):
         covariance = centred.T @ centred / len(centred)
         _require_full_rank_noise_covariance(covariance, label="centroid_errors covariance")
         width = max(1.25 * fft_side, 2 * np.max(np.abs(centred)) + 8)
+        if frequency_spacing is not None:
+            spacing = _quantity(frequency_spacing, _FREQUENCY_UNIT, "frequency_spacing", ndim=0)
+            if spacing.value <= 0:
+                raise ValueError("frequency_spacing must be positive.")
+            width = 1 / spacing.value
         pixel = width / fft_side
         radius = int(np.ceil(band.value * width)) + 3
         if 2 * radius + 1 >= fft_side:

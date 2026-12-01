@@ -80,6 +80,10 @@ def test_refractivity_configuration(config):
 
 def test_model_precision_selection(monkeypatch):
     default = HoPsfModel()
+    assert default.model == "full"
+    assert HoPsfModel(model="reduced").model == "reduced"
+    with pytest.raises(ValueError, match="model must be"):
+        HoPsfModel(model="other")
     assert default.backend == "cpu"
     assert default.precision == "float64"
     assert HoPsfModel(backend="cpu", precision="float32").precision == "float32"
@@ -138,6 +142,41 @@ def corrected_config(config, monkeypatch):
         residual_high_order_loop=LoopConfig(gain=1 * u.one, delay_frames=1),
         estimator_regularization=0.1,
     )
+
+
+def test_reduced_prediction_with_and_without_directional_correction(corrected_config):
+    from ao_core.models.uncertainty import SamplingSettings
+
+    config = replace(
+        corrected_config,
+        pupil=Pupil(amplitude=np.ones((24, 24)), pitch=(4 / 24) * u.m),
+        high_order_sources=replace(
+            corrected_config.high_order_sources,
+            directions=[[-30, 0], [0, -30], [30, 0], [0, 30]] * u.arcsec,
+        ),
+        sampling_uncertainty_model=SamplingSettings(
+            zernike_radial_order=5,
+            modal_pupil_samples=16,
+            science_pupil_samples=16,
+            science_min_radial_nodes=24,
+            science_min_angular_nodes=32,
+        ),
+    )
+    predictor = HoPsfModel(model="reduced")
+    directional = predictor.predict(HoPsfRequest(config=config))
+    common = predictor.predict(
+        HoPsfRequest(
+            config=replace(
+                config, mirrors=config.mirrors[:1], residual_high_order_loop=None
+            )
+        )
+    )
+    for result in (common, directional):
+        assert result.psfs.shape == (3, 16, 16)
+        assert np.isfinite(result.psfs).all()
+        fraction = result.psfs.sum(axis=(-2, -1)) / result.full_flux
+        assert np.all((fraction > 0) & (fraction < 1))
+    assert not np.allclose(common.psfs, directional.psfs)
 
 
 @pytest.mark.parametrize(
@@ -302,7 +341,9 @@ def test_invalid_common_fit_target_is_rejected_before_phase(
     def prepare_atmosphere(*args):
         pytest.fail("Built atmospheric spectra before validating the fit target")
 
-    monkeypatch.setattr(_atmosphere.AtmosphericPhaseModel, "prepare", prepare_atmosphere)
+    monkeypatch.setattr(
+        _atmosphere.AtmosphericPhaseModel, "prepare", prepare_atmosphere
+    )
     fitting = (
         None
         if weights is None

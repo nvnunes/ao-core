@@ -150,7 +150,106 @@ class CoreTransform:
         return self._waves(y).swapaxes(-1, -2) @ gradient @ self._waves(x)
 
 
-class CompactScienceOptics:
+class CompactPupilOptics:
+    """Restore signed optical lags on the native pupil from a compact grid."""
+
+    def __init__(
+        self,
+        pupil,
+        base,
+        atmosphere,
+        diameter,
+        wave,
+        science_side,
+        *,
+        remove_science_tilt,
+    ):
+        support = self.support = pupil.span.to_value(u.m)
+        amplitude = pupil.amplitude
+        ncpa = pupil.static_opd.to_value(u.nm)
+        if remove_science_tilt:
+            mask = amplitude > 0
+            y_native, x_native = np.nonzero(mask)
+            slopes = np.column_stack((x_native, y_native)).astype(float)
+            slopes -= slopes.mean(axis=0)
+            ncpa = np.broadcast_to(ncpa, amplitude.shape).astype(float, copy=True)
+            ncpa[mask] -= slopes @ np.linalg.lstsq(slopes, ncpa[mask], rcond=None)[0]
+        field = amplitude * np.exp(2j * np.pi * ncpa * 1e-9 / wave)
+        self.native_side = len(field)
+        self.science_side = science_side
+        self.size = 4 * (self.native_side - 1)
+        self.flux = np.sum(amplitude**2)
+        self.diffraction_norm = np.sum(amplitude) ** 2
+        weights = _cell_weights(self.native_side, self.science_side)
+        coarse_field = weights @ field @ weights.T
+        occupancy = weights @ amplitude**2 @ weights.T > 0
+        y, x = np.nonzero(occupancy)
+        coordinates = (
+            np.column_stack((x, y)) * support / (self.science_side - 1) - support / 2
+        )
+        raw = raw_modes(base, base.labels, diameter)
+        transform = np.linalg.lstsq(
+            np.vstack((np.ones(raw.shape[1]), raw)).T, base.basis.T, rcond=None
+        )[0].T
+        raw = raw_modes(SimpleNamespace(coordinates=coordinates), base.labels, diameter)
+        basis = transform @ np.vstack((np.ones(len(x)), raw))
+        self.pupil = replace(base, coordinates=coordinates, basis=basis)
+        self.tilt = None
+        if remove_science_tilt:
+            slopes = basis[:2].T
+            self.tilt, _ = np.linalg.qr(slopes - slopes.mean(axis=0))
+        y_lag = y[:, None] - y + self.science_side - 1
+        x_lag = x[:, None] - x + self.science_side - 1
+        self.coarse_lags = 2 * self.science_side - 1
+        self.flat_lag = (y_lag * self.coarse_lags + x_lag).ravel()
+        sampled = coarse_field[y, x]
+        self.static_pairs = sampled[:, None] * sampled.conj()
+        scale = float(atmosphere.reference_wavelength.to_value(u.m)) / wave
+        high = _high_structure(
+            self.native_side, support / (self.native_side - 1), atmosphere, scale
+        )
+        self.transfer = StaticTransfer(field, coarse_field, high)
+        coarse_high = _high_structure(
+            self.science_side, support / (self.science_side - 1), atmosphere, scale
+        )
+        self.high_pairs = coarse_high[abs(y[:, None] - y), abs(x[:, None] - x)]
+        lags = np.arange(1 - self.native_side, self.native_side)
+        self.fft_index = np.ix_(lags % self.size, np.arange(self.native_side))
+
+    @cached_property
+    def pupil_offsets(self):
+        spacing = self.support / (self.science_side - 1)
+        offset = np.arange(1 - self.science_side, self.science_side) * spacing
+        x, y = np.meshgrid(offset, offset)
+        offsets = np.column_stack((x.ravel(), y.ravel()))
+        pairs = self.flat_lag.reshape(len(self.pupil.coordinates), -1)
+        return offsets, pairs
+
+    def _coherence(self, structure, *, device="cpu", dtype=np.float64):
+        if self.tilt is not None:
+            structure = _without_science_tilt(structure, self.tilt)
+        variance = (structure - self.high_pairs).astype(dtype, copy=False)
+        if device == "mps":
+            import torch
+
+            variance = (
+                (-0.5 * torch.as_tensor(variance, device="mps")).exp().cpu().numpy()
+            )
+        else:
+            variance = _coherence_from_variance_buffer(variance)
+        return self.static_pairs * variance
+
+    def optical_lags(self, coherence):
+        coarse = _sum_pairs_by_lag(coherence, self.flat_lag, self.coarse_lags**2)
+        return self.transfer.mean(coarse.reshape(self.coarse_lags, self.coarse_lags))
+
+    def native_image(self, mean_otf):
+        plane = np.zeros((self.size, self.size // 2 + 1), complex)
+        plane[self.fft_index] = mean_otf[:, self.native_side - 1 :]
+        return hfft2(plane, s=(self.size, self.size)) / (self.size**2 * self.flux)
+
+
+class CompactScienceOptics(CompactPupilOptics):
     """Reuse one wavelength's static optics for field predictions.
 
     The supplied point predictor owns the AO covariance and modal basis. All
@@ -172,63 +271,19 @@ class CompactScienceOptics:
         self._atmosphere_at_frame = atmosphere_at_frame
         self._detector_side = detector_side
         self.pixel = predictor.metadata["pixel_scale_mas"]
-        wave = predictor.metadata["wavelength_m"]
-        support = predictor.metadata["support_m"]
-        amplitude = predictor.pupil
-        ncpa = predictor.configuration.pupil.static_opd.to_value(u.nm)
-        if remove_science_tilt:
-            mask = amplitude > 0
-            y_native, x_native = np.nonzero(mask)
-            slopes = np.column_stack((x_native, y_native)).astype(float)
-            slopes -= slopes.mean(axis=0)
-            ncpa = np.broadcast_to(ncpa, amplitude.shape).astype(float, copy=True)
-            ncpa[mask] -= slopes @ np.linalg.lstsq(slopes, ncpa[mask], rcond=None)[0]
-        field = amplitude * np.exp(2j * np.pi * ncpa * 1e-9 / wave)
-        self.native_side = len(field)
-        self.science_side = predictor.science_side
-        self.size = 4 * (self.native_side - 1)
-        self.flux = np.sum(amplitude**2)
-        self.diffraction_norm = np.sum(amplitude) ** 2
-        weights = _cell_weights(self.native_side, self.science_side)
-        coarse_field = weights @ field @ weights.T
-        occupancy = weights @ amplitude**2 @ weights.T > 0
-        y, x = np.nonzero(occupancy)
-        coordinates = (
-            np.column_stack((x, y)) * support / (self.science_side - 1) - support / 2
+        config = predictor.configuration
+        super().__init__(
+            config.pupil,
+            predictor.optical,
+            config.atmosphere,
+            config.telescope.diameter.to_value(u.m),
+            predictor.metadata["wavelength_m"],
+            predictor.science_side,
+            remove_science_tilt=remove_science_tilt,
         )
-        base = predictor.optical
-        diameter = float(predictor.configuration.telescope.diameter.to_value(u.m))
-        raw = raw_modes(base, base.labels, diameter)
-        transform = np.linalg.lstsq(
-            np.vstack((np.ones(raw.shape[1]), raw)).T, base.basis.T, rcond=None
-        )[0].T
-        raw = raw_modes(SimpleNamespace(coordinates=coordinates), base.labels, diameter)
-        basis = transform @ np.vstack((np.ones(len(x)), raw))
-        self.pupil = replace(base, coordinates=coordinates, basis=basis)
-        self.tilt = None
-        if remove_science_tilt:
-            slopes = basis[:2].T
-            self.tilt, _ = np.linalg.qr(slopes - slopes.mean(axis=0))
-        y_lag = y[:, None] - y + self.science_side - 1
-        x_lag = x[:, None] - x + self.science_side - 1
-        self.coarse_lags = 2 * self.science_side - 1
-        self.flat_lag = (y_lag * self.coarse_lags + x_lag).ravel()
-        sampled = coarse_field[y, x]
-        self.static_pairs = sampled[:, None] * sampled.conj()
-        atmosphere = predictor.configuration.atmosphere
-        scale = float(atmosphere.reference_wavelength.to_value(u.m)) / wave
-        high = _high_structure(
-            self.native_side, support / (self.native_side - 1), atmosphere, scale
-        )
-        self.transfer = StaticTransfer(field, coarse_field, high)
-        coarse_high = _high_structure(
-            self.science_side, support / (self.science_side - 1), atmosphere, scale
-        )
-        self.high_pairs = coarse_high[abs(y[:, None] - y), abs(x[:, None] - x)]
         lags = np.arange(1 - self.native_side, self.native_side)
         self.frequency = 2 * np.pi * lags / self.size
         self._core_transforms = {}
-        self.fft_index = np.ix_(lags % self.size, np.arange(self.native_side))
         fy, fx = np.meshgrid(self.frequency, self.frequency, indexing="ij")
         self.derivatives = -1j * np.array([fx, fy])
         self.curvature = -self.derivatives[:, None] * self.derivatives[None, :]
@@ -256,15 +311,6 @@ class CompactScienceOptics:
     def lag_weights(self):
         period = self.predictor.grids[0][0]
         return self.science.context.zero_lag_weights(round(period / self.predictor.dt))
-
-    @cached_property
-    def pupil_offsets(self):
-        spacing = self.predictor.metadata["support_m"] / (self.science_side - 1)
-        offset = np.arange(1 - self.science_side, self.science_side) * spacing
-        x, y = np.meshgrid(offset, offset)
-        offsets = np.column_stack((x.ravel(), y.ravel()))
-        pairs = self.flat_lag.reshape(len(self.pupil.coordinates), -1)
-        return offsets, pairs
 
     @cached_property
     def full_atmospheric_offsets(self):
@@ -315,9 +361,7 @@ class CompactScienceOptics:
         ee_kernel = self.aperture / norm
         sr_kernel = peak * (norm / self.diffraction_norm)
 
-        plane = np.zeros((self.size, self.size // 2 + 1), complex)
-        plane[self.fft_index] = mean_otf[:, self.native_side - 1 :]
-        image = hfft2(plane, s=(self.size, self.size)) / norm
+        image = self.native_image(mean_otf)
         if not self._valid_mean_psf(image):
             raise ValueError(
                 "Compact static transfer did not produce a nonnegative, unit-flux mean PSF"
@@ -355,20 +399,10 @@ class CompactScienceOptics:
         width_kernel = transform.kernel(gradient, y, x) / norm
         return means, (sr_kernel, ee_kernel, width_kernel)
 
-    def _coherence(self, structure):
-        if self.tilt is not None:
-            structure = _without_science_tilt(structure, self.tilt)
-        return self.static_pairs * _coherence_from_variance_buffer(
-            structure - self.high_pairs
-        )
-
     def metric_response(self, structure, *, means_only=False, lag_grid=False):
         """Build the metric kernels from the restored structure on the compact pupil."""
         coherence = self._coherence(structure)
-        coarse = _sum_pairs_by_lag(coherence, self.flat_lag, self.coarse_lags**2)
-        mean_otf = self.transfer.mean(
-            coarse.reshape(self.coarse_lags, self.coarse_lags)
-        )
+        mean_otf = self.optical_lags(coherence)
         means, native_kernels = self._kernels(mean_otf, means_only=means_only)
         if means_only:
             return means, None, None
@@ -380,7 +414,8 @@ class CompactScienceOptics:
 
     def _provided_mean(self, position):
         reference = self.mean_psf_provider(
-            self.predictor.metadata["wavelength_m"] * u.m, np.asarray(position) * u.arcsec
+            self.predictor.metadata["wavelength_m"] * u.m,
+            np.asarray(position) * u.arcsec,
         )
         if not isinstance(reference, MeanPsf):
             raise TypeError("mean_psf_provider must return a MeanPsf")
@@ -399,15 +434,24 @@ class CompactScienceOptics:
             centre = np.arange(len(reference.image)) - (len(reference.image) - 1) / 2
             wave = np.exp(-1j * centre[:, None] * self.frequency * scale)
             norm = scale**2 / (self.size**2 * self.flux)
-            native = np.array([(wave.T @ gradient @ wave) * norm for gradient in gradients])
+            native = np.array(
+                [(wave.T @ gradient @ wave) * norm for gradient in gradients]
+            )
             kernels = self.transfer.responses(native)
         first, second, tails = phase_responses(
-            self.pupil.basis, modal, kernels, coherence, tail_order=6,
+            self.pupil.basis,
+            modal,
+            kernels,
+            coherence,
+            tail_order=6,
             lag_indices=self.flat_lag.reshape(coherence.shape),
         )
         if self.mean_psf_provider is not None:
             second[:, :2, :2] = mean_psf_tilt_hessian(
-                reference, gradients, self.pupil, self.predictor.metadata["wavelength_m"]
+                reference,
+                gradients,
+                self.pupil,
+                self.predictor.metadata["wavelength_m"],
             )
         return means, first, second, tails
 

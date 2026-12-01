@@ -16,7 +16,6 @@ from scipy.linalg import block_diag
 
 from ._compact_optics import CompactScienceOptics
 from ._exposure import atmospheric_lags, integrate_metric_lags
-from ._field_covariance import _required
 from ._metric_covariance import (
     LEVELS,
     CPUCompactFastBatch,
@@ -26,9 +25,9 @@ from ._metric_covariance import (
 from ._reference_psf import MeanPsf
 from ._sampling_grid import SamplingSettings
 from ._units import _PhysicalRecord, _quantity, validate_float_dtype
-from .atmosphere import project_atmosphere
 from .config import Configuration
 from .control import integrator_noise_lags
+from .ho._modal import ModalHoCorrection, _required, project_modal_geometry
 from .metrics import metric_covariance
 from .pupil import ARCSEC, make_pupil, optical_pupil
 from .residual import FieldCovariance
@@ -91,7 +90,9 @@ class FastSettings(UncertaintyModelSettings):
             if not callable(self.mean_psf_provider):
                 raise TypeError("mean_psf_provider must be callable")
             if self.remove_science_tilt:
-                raise ValueError("remove_science_tilt requires Fast's restored mean PSF")
+                raise ValueError(
+                    "remove_science_tilt requires Fast's restored mean PSF"
+                )
 
 
 @dataclass(frozen=True, kw_only=True, eq=False)
@@ -237,18 +238,10 @@ def _sampling_frame_interval(config):
 
 def _project_sampling_configuration(config):
     """Resolve the observing geometry used by the sampling calculations."""
-    atmosphere = _required(
-        config.atmosphere, "Atmosphere", "reference_wavelength", "layer_heights"
-    )
-    atmosphere, airmass = project_atmosphere(
-        atmosphere, config.telescope.zenith_angle
-    )
-    high_order = _required(config.high_order_sources, "Beacon geometry", "height")
+    config = project_modal_geometry(config)
     low_order = _required(config.low_order_sources, "Guide stars", "wavelengths")
     return replace(
         config,
-        atmosphere=atmosphere,
-        high_order_sources=replace(high_order, height=high_order.height * airmass),
         low_order_sources=replace(
             low_order, directions=u.Quantity([star.position for star in config.ngs])
         ),
@@ -391,12 +384,11 @@ def _prepare_sensing(
         transform = np.kron(np.eye(len(directions)), inverse_angle)
         prior = transform @ ngs_noise_covariance.to_value(u.mas**2) @ transform.T
     # The sensing grid uses unshifted polar rings. The science grid is staggered.
-    field = FieldCovariance(
+    field = ModalHoCorrection(
         configuration,
         pupil,
         wavelength * u.m,
         *sensing_grid,
-        period=None,
         common_only=True,
     )
     gains, innovations, responses = [], [], []
@@ -685,7 +677,10 @@ class SamplingUncertaintyModel:
             images = {}
 
             def mean_psf(wavelength, position):
-                key = float(wavelength.to_value(u.m)), tuple(position.to_value(u.arcsec))
+                key = (
+                    float(wavelength.to_value(u.m)),
+                    tuple(position.to_value(u.arcsec)),
+                )
                 if key not in images:
                     images[key] = provider(wavelength, position)
                 return images[key]
@@ -693,7 +688,9 @@ class SamplingUncertaintyModel:
             requests = [
                 replace(
                     request,
-                    model_settings=replace(request.model_settings, mean_psf_provider=mean_psf),
+                    model_settings=replace(
+                        request.model_settings, mean_psf_provider=mean_psf
+                    ),
                 )
                 for request in requests
             ]
@@ -861,8 +858,12 @@ class SamplingUncertaintyModel:
                     device=covariance_device,
                 )
             else:
-                means, *response = optics.fast_phase_response(structure, modal_lags[0], xy)
-                lags = {"fast": (indices["fast"], metric_covariance(modal_lags, *response))}
+                means, *response = optics.fast_phase_response(
+                    structure, modal_lags[0], xy
+                )
+                lags = {
+                    "fast": (indices["fast"], metric_covariance(modal_lags, *response))
+                }
             yield band, xy, means, lags
 
     @staticmethod
@@ -933,7 +934,11 @@ class SamplingUncertaintyModel:
         wavelength = float(request.wavelength.value)
         sensing_key = self._sensing_key
         key = (
-            sensing_key, grid, windows, compact, spectral_interval,
+            sensing_key,
+            grid,
+            windows,
+            compact,
+            spectral_interval,
             id(_mean_psf_provider(request)),
         )
         if key != self._grid_key:

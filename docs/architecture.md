@@ -34,13 +34,12 @@ response and covariance propagation to predict measurement variability.
 Measured values from supplied PSFs come from `ao_core.stats`.
 
 `ao_core.models.ho` provides the analytical high-order PSF model.
-`HoPsfModel` composes WFS and correction-stage responses with the atmospheric
-and chromatic phase calculations. It passes `phase_residual=None` to image
-formation for diffraction, and factored residual covariance for corrected
-predictions. The covariance includes the common–science command cross term
-when both stages are active. The analytical residual-coma calculation reuses
-the finite-aperture common-mirror preparation and projects the applied
-correction onto the requested coma modes.
+`HoPsfModel` offers Full finite-aperture correction and Reduced modal
+correction. Full composes physical WFS and mirror responses, including the
+common–science command cross-covariance when both stages are active.
+The analytical residual-coma calculation reuses Full's finite-aperture
+common-mirror preparation. Sampling Uncertainty reuses Reduced's modal
+HO correction and combines it with LO at the covariance level.
 `ao_core.models.lo` provides analytical covariance and NGS sensing models
 and the closed-loop solve for Single Gaussian, Sampled Centroid Error and
 Fourier Centroid Error displacement distributions. Applications supply the physical inputs and evaluate the

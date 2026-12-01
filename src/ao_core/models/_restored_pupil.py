@@ -34,10 +34,14 @@ class FullScienceMean:
         angular_order,
         angular_offset=0.0,
         pupil_offsets=None,
+        ho_only=False,
     ):
         self.context = context
         self.geometry = geometry
         self.tilt_noise = tilt_noise
+        self.lo = (
+            np.zeros((2, len(context.weights)), complex) if ho_only else context.lo
+        )
         angular = angular_order
         fx, fy, _ = quadrature(radial_order, angular, CORRECTION_CUTOFF, angular_offset)
         pupil = geometry.pupil
@@ -57,7 +61,7 @@ class FullScienceMean:
                 "The science mean and time covariance require the same Fourier grid"
             )
         if getattr(self.context, "instantaneous", False):
-            weights, lo = self.context.weights, self.context.lo
+            weights, lo = self.context.weights, self.lo
             self._root_weights = np.sqrt(weights)
             self._lo_correction_covariance = (lo * weights).view(float) @ lo.view(
                 float
@@ -100,7 +104,7 @@ class FullScienceMean:
         if terms is None:
             terms = context.direction_terms(np.asarray(xy) * ARCSEC)
         phase, _, high = terms
-        correction = np.vstack([context.lo, high])
+        correction = np.vstack([self.lo, high])
         weighted = np.multiply(correction, context.weights, dtype=phase.dtype)
         correction_cov = (weighted @ correction.conj().T).real * context.scale**2
         correction_cov[:2, :2] += self.tilt_noise
@@ -186,7 +190,6 @@ class FullScienceMean:
         modes, high_modes = context.nmodes, context.nmodes - 2
         instantaneous = getattr(context, "instantaneous", False)
         compact = getattr(context, "compact", False)
-        factored = instantaneous or compact
         if instantaneous and lag_weights is not None:
             raise ValueError("Modal lags require the temporal Fourier grid")
         if spectrum is not None and (
@@ -208,29 +211,7 @@ class FullScienceMean:
             offset = layer * layer_size
             return slice(offset + nodes.start, offset + nodes.stop)
 
-        target = np.zeros((batch, high_modes, context.inverse.shape[0]))
-        for layer in range(self.layers):
-            for ring in rings:
-                nodes = slice(ring.start * self.angular, ring.stop * self.angular)
-                samples = samples_for(layer, nodes)
-                phase = np.exp(2j * np.pi * (directions @ context.spatial[samples].T))
-                if factored:
-                    weighted_phase = phase * context.weights[samples]
-                    high = (
-                        weighted_phase[:, None, :] * context.original[None, 2:, nodes]
-                    )
-                    measured = context.lgs_measurement(samples).view(float)
-                else:
-                    high = phase[:, None, :] * context.original[None, 2:, samples]
-                    measured = (
-                        context.weighted_measurement[:, samples].conj().view(float)
-                    )
-                # Interleaved real/imaginary columns give the real inner
-                # product without evaluating or storing the imaginary result.
-                cross = high.reshape(batch * high_modes, -1).view(float) @ measured.T
-                target += cross.reshape(target.shape)
-                del high, measured
-        reconstructor = (target @ context.inverse).reshape(batch * high_modes, -1)
+        reconstructor = context.field_reconstructors(directions, rings, self.angular)
 
         covariance = np.zeros((batch, modes, modes))
         if instantaneous:
@@ -247,21 +228,8 @@ class FullScienceMean:
             for layer in range(self.layers):
                 samples = samples_for(layer, nodes)
                 phase = np.exp(2j * np.pi * (directions @ context.spatial[samples].T))
-                common = context.common[:, samples]
-                if factored:
-                    residual = context.factored_residual(samples, common)
-                else:
-                    residual = context.residual[:, samples]
-                # Reconstruction coefficients are real. Apply them to both
-                # residual components together and recover the complex layout.
-                high = (
-                    (reconstructor @ residual.view(float))
-                    .view(complex)
-                    .reshape(batch, high_modes, -1)
-                )
-                del residual
-                high += common
-                lo = context.lo[:, samples]
+                high = context.field_correction(reconstructor, samples, batch)
+                lo = self.lo[:, samples]
                 if instantaneous:
                     # LO is field-independent. Keep it separate so the
                     # high-order result can be weighted and reused in place.

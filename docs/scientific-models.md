@@ -100,9 +100,17 @@ and `settling_cut` cover scalar feedback and its settling window.
 ## High-Order PSFs
 
 `HoPsfModel.predict()` takes a `HoPsfRequest` with resolved science
-directions, one wavelength, and detector sampling. For diffraction, supply
-the pupil with `atmosphere=None` and no mirrors. For corrected PSFs, supply
-the atmosphere, guide stars, square lenslets, a ground-conjugate Gaussian
+directions, one wavelength, and detector sampling. Both models share the
+diffraction-only calculation. Supply the pupil with `atmosphere=None`,
+no mirrors and no residual HO loop to use it.
+
+Select `HoPsfModel(model="full")` for finite-aperture correction or
+`HoPsfModel(model="reduced")` for modal correction. Full is the default.
+
+### Full high-order PSFs
+
+For corrected PSFs, supply the atmosphere, guide stars, square lenslets,
+a ground-conjugate Gaussian
 common DM, and the common high-order loop (`high_order_loop`). The default
 phase-fit reconstructor also uses a fitting field. The calculation uses
 instantaneous noise-free slope measurements and projected
@@ -178,9 +186,33 @@ the detector image from it. `AtmosphericPhaseModel` supplies the uncorrected
 layer spectra and the high-frequency atmospheric tail. `ChromaticPhaseModel`
 supplies differential refraction and correction chromatism.
 
+### Reduced high-order PSFs
+
+Reduced represents LGS measurements and the common-mirror response in a
+pupil mode basis. Supply four LGS directions and a finite beacon height,
+the fitting field, and the common HO loop. Set the residual HO loop to
+unit gain with one frame of delay to apply the directional modal correction.
+The common loop sets the frame cadence.
+
+Reduced uses `ModalPupilSamples`, `SciencePupilSamples` and
+`ZernikeRadialOrder` from [Sampling Settings](#sampling-settings). It uses
+`ScienceMinRadialNodes` and `ScienceMinAngularNodes` as fixed quadrature
+sizes. Reduced restores pupil coherence using the native static OPD map. The Fourier period must
+cover the pupil and output window with an even integer number of native
+pupil samples. Both detector origins and the full-plane flux convention
+are the same as for Full. With `tilt_removal="pupil_fit"`, Reduced uses
+equal weights on illuminated native samples for static OPD and on occupied
+compact samples for atmospheric phase. Full weights the fit by pupil
+intensity. The distinction matters for pupils with nonuniform transmission.
+
+The modal correction and detector transform use float64. With
+`precision="float32"`, the atmospheric exponential for each pupil pair
+uses float32 on the selected backend. See [Sampling Uncertainty](#sampling-uncertainty)
+for the joint HO and LO covariance calculation.
+
 ### Assemble the High-Order Components
 
-Pass `HoPsfModel.Components` to select the WFS and correction stages.
+For Full, pass `HoPsfModel.Components` to select the WFS and correction stages.
 Each `HoPsfModel.Stage` groups a DM, reconstructor, and controller. The
 request supplies the physical inputs, including the atmosphere, loop timing,
 and mirror calibration. This example selects the defaults for a common DM and
@@ -319,7 +351,9 @@ one from a supplied EE/FWHM convention, use
 preparation across points, wavelengths and exposures. Fast contracts the
 modal covariance through finite Gaussian order. Balanced keeps all orders
 of the modal covariance. Full uses the restored pupil covariance for all
-orders. The restored mean PSF is the default. All three measure EE100 in a
+orders. By default, the three levels share a restored mean formed from
+Reduced's HO response and the LO tilt covariance, including the same-frame
+HO–LO cross-covariance. All three measure EE100 in a
 100 mas square centered at the nominal source. The sampling calculation uses
 four laser beacons. Fast optionally accepts
 `FastSettings(remove_science_tilt=True)` as `model_settings`.

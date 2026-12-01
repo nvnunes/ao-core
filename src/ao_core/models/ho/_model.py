@@ -314,18 +314,22 @@ class HoPsfModel:
     def __init__(
         self,
         *,
+        model: Literal["full", "reduced"] = "full",
         components: HoPsfModel.Components | None = None,
         backend: Literal["cpu", "mps"] = "cpu",
         precision: Literal["float64", "float32"] | None = None,
     ):
         """Select scientific components, execution backend and precision.
 
-        With no explicit components, use finite Shack–Hartmann sensing,
-        Gaussian DMs, phase fitting and closed-loop projected POLC. When
-        the configuration includes a science DM, add delayed residual control.
+        Full uses finite Shack–Hartmann sensing, Gaussian DMs, phase
+        fitting and closed-loop projected POLC by default. A configured
+        science DM adds delayed residual control. Reduced uses modal
+        sensing and correction on a compact pupil. Explicit components
+        apply only to Full.
 
-        CPU defaults to float64. MPS defaults to and requires float32. Metal
-        evaluates the phase–command slope queries and spectral products,
+        CPU defaults to float64. MPS defaults to and requires float32.
+        Reduced uses the selected backend and precision for pupil coherence.
+        For Full, Metal evaluates the phase–command slope queries and spectral products,
         assembles residual covariance blocks, and integrates pupil pairs.
         Mixed precision uses float32 for science DM spline sampling,
         phase–command slope products, residual covariance blocks and
@@ -342,6 +346,10 @@ class HoPsfModel:
         cross moments and renders once in float64 on the CPU. A failed
         float64 check raises an error.
         """
+        if model not in ("full", "reduced"):
+            raise ValueError("HO PSF model must be 'full' or 'reduced'")
+        if model == "reduced" and components is not None:
+            raise ValueError("Custom components require the Full HO PSF model")
         if components is not None and not isinstance(components, self.Components):
             raise TypeError("components must be HoPsfModel.Components")
         if backend not in ("cpu", "mps"):
@@ -354,9 +362,15 @@ class HoPsfModel:
             if precision != "float32":
                 raise ValueError("HO PSF backend='mps' requires precision='float32'")
             require_mps()
+        self._model = model
         self._backend = backend
         self._precision = precision
         self._components = components
+
+    @property
+    def model(self) -> Literal["full", "reduced"]:
+        """The selected high-order correction model."""
+        return self._model
 
     @property
     def backend(self) -> Literal["cpu", "mps"]:
@@ -400,14 +414,16 @@ class HoPsfModel:
     ) -> CommandLayout:
         """Return the ordered axes of a stage's actuator-by-slope matrix.
 
-        Resolve pupil, sensing and mirror geometry without preparing the
-        atmospheric prior or running a prediction. Raises if the requested
-        stage or the required geometry is missing.
+        Available with the Full model. Resolve pupil, sensing and mirror
+        geometry without preparing the atmospheric prior or running a
+        prediction. Raises if the requested stage or required geometry is missing.
         """
         if not isinstance(request, HoPsfRequest):
             raise TypeError("request must be a HoPsfRequest")
         if stage not in ("common", "science"):
             raise ValueError("stage must be 'common' or 'science'")
+        if self.model == "reduced":
+            raise ValueError("A physical command layout requires the Full HO PSF model")
         config = request.config
         if config.pupil is None:
             raise ValueError("HO command layout requires a resolved pupil")
@@ -431,8 +447,8 @@ class HoPsfModel:
         The diffraction calculation requires a resolved pupil and telescope
         diameter, science directions and wavelength, and a pixel scale and
         positive even FieldOfView. With atmosphere present, the calculation
-        also requires a common DM, guiding inputs, and the common high-order
-        loop. A fitted common reconstructor requires fitting directions and
+        in Full also requires a common DM, guiding inputs, and the common
+        high-order loop. A fitted common reconstructor requires fitting directions and
         weights. The nominal square lenslet grid must span the
         telescope diameter. The Fourier period, wavelength divided by pixel
         angle in radians, must span a positive even number of lenslet pitches.
@@ -440,6 +456,15 @@ class HoPsfModel:
         a static sampling policy. The residual high-order loop supplies the
         science DM gain and its delay in common-loop frames. Zero residual-loop
         gain disables the science DM correction.
+
+        With atmosphere present, Reduced uses four laser beacons, a common
+        HO loop, a fitting field and the modal and science grids in
+        `sampling_uncertainty_model`. Its optional science loop uses unit gain
+        and a one-frame delay on the common HO clock. It uses the original
+        sampled pupil and static OPD map, with an even Fourier period in pupil
+        samples. With ``tilt_removal="pupil_fit"``, Reduced fits tilt with
+        equal sample weights. Full weights the fit by pupil intensity.
+        Both models share the diffraction-only calculation.
         """
         if not isinstance(request, HoPsfRequest):
             raise TypeError("request must be a HoPsfRequest")
@@ -477,31 +502,21 @@ class HoPsfModel:
         wavelength = sources.wavelengths[0]
         pixel_scale = detector.pixel_scale * u.pix
         period = wavelength.to_value(u.m) / pixel_scale.to_value(u.rad)
-        opd = config.pupil.static_opd.to_value(u.m)
-        amplitude = config.pupil.amplitude
-        illuminated = amplitude > 0
-        illuminated_opd = opd[illuminated]
-        phase = None
-        if np.any(illuminated_opd != illuminated_opd[0]):
-            if config.static_opd_sampling is None:
-                raise ValueError("Varying static OPD requires static_opd_sampling")
-            illuminated_opd -= illuminated_opd[0]
-            illuminated_opd -= np.average(
-                illuminated_opd, weights=amplitude[illuminated] ** 2
-            )
-            phase = np.zeros_like(opd)
-            phase[illuminated] = 2 * np.pi * illuminated_opd / wavelength.to_value(u.m)
-        if config.atmosphere is not None:
-            images, full_flux = self._predict_corrected(
+        if config.atmosphere is not None and self.model == "reduced":
+            from ._reduced import predict_reduced
+
+            images, full_flux = predict_reduced(
                 config,
                 period,
                 wavelength.to_value(u.m),
                 int(image_side),
-                phase,
+                backend=self.backend,
+                precision=self.precision,
             )
         else:
-            prepared = _PreparedOptics(config, period, int(image_side), phase)
-            images, full_flux = self._form_psf(prepared, phase_residual=None)
+            images, full_flux = self._predict_full(
+                config, period, wavelength.to_value(u.m), int(image_side)
+            )
         psfs = np.frombuffer(images.tobytes(), dtype=images.dtype).reshape(images.shape)
         if psfs.ndim == 2:
             psfs = np.broadcast_to(psfs, (len(sources.directions), *psfs.shape))
@@ -516,6 +531,34 @@ class HoPsfModel:
             ),
             full_flux=full_flux,
         )
+
+    def _predict_full(self, config, period, wavelength, image_side):
+        opd = config.pupil.static_opd.to_value(u.m)
+        amplitude = config.pupil.amplitude
+        illuminated = amplitude > 0
+        illuminated_opd = opd[illuminated]
+        phase = None
+        if np.any(illuminated_opd != illuminated_opd[0]):
+            if config.static_opd_sampling is None:
+                raise ValueError("Varying static OPD requires static_opd_sampling")
+            illuminated_opd -= illuminated_opd[0]
+            illuminated_opd -= np.average(
+                illuminated_opd, weights=amplitude[illuminated] ** 2
+            )
+            phase = np.zeros_like(opd)
+            phase[illuminated] = 2 * np.pi * illuminated_opd / wavelength
+        if config.atmosphere is not None:
+            images, full_flux = self._predict_corrected(
+                config,
+                period,
+                wavelength,
+                image_side,
+                phase,
+            )
+        else:
+            prepared = _PreparedOptics(config, period, image_side, phase)
+            images, full_flux = self._form_psf(prepared, phase_residual=None)
+        return images, full_flux
 
     def _predict_corrected(self, config, period, wavelength, image_side, phase):
         """Fit the correction once, then evaluate the science field in bounded batches."""

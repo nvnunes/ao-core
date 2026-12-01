@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 import numpy as np
 from astropy import units as u
-from numpy.typing import ArrayLike, DTypeLike, NDArray
+from numpy.typing import DTypeLike, NDArray
 
 from .._units import validate_float_dtype
 from ..control import (
@@ -25,9 +25,7 @@ from ..residual import (
 )
 from ._distribution import (
     LowOrderDistribution,
-    NumericalLowOrderDistribution,
-    _readonly_array,
-    _validate_mixture_weights,
+    SampledCentroidErrorDistribution,
 )
 from ._fourier_centroid_error import (
     CentroidErrorFourierTable,
@@ -162,7 +160,7 @@ class LoBlurModel(ABC):
         terms: TiltCommandCovariances
         residual_covariance: TiltResidualCovariances
         displacement_distribution: (
-            LowOrderDistribution | NumericalLowOrderDistribution | FourierCentroidErrorDistribution
+            LowOrderDistribution | SampledCentroidErrorDistribution | FourierCentroidErrorDistribution
         )
 
     def compute_blur(
@@ -193,7 +191,7 @@ class LoBlurModel(ABC):
     @abstractmethod
     def displacement_distribution(
         self, control: TipTiltControl, noiseless: u.Quantity, command_noise: u.Quantity
-    ) -> LowOrderDistribution | NumericalLowOrderDistribution | FourierCentroidErrorDistribution:
+    ) -> LowOrderDistribution | SampledCentroidErrorDistribution | FourierCentroidErrorDistribution:
         """Form the blur from a solved or restored loop.
 
         Supply noiseless (science, 2, 2) and command-noise (2, 2)
@@ -207,53 +205,15 @@ class GaussianBlurModel(LoBlurModel):
 
     def displacement_distribution(self, control, noiseless, command_noise):
         """Form a Gaussian with the total residual covariance."""
-        return _gaussian_distribution(noiseless, command_noise, dtype=self.dtype)
-
-
-@dataclass(frozen=True, kw_only=True)
-class DualGaussianBlurModel(LoBlurModel):
-    """Represent the angular blur as two centred Gaussian components.
-
-    Attributes:
-        weights: Two positive weights summing to one.
-        noise_scales: Two positive noise covariance scales with weighted mean one.
-    """
-
-    weights: ArrayLike
-    noise_scales: ArrayLike
-
-    def __post_init__(self):
-        super().__post_init__()
-        weights = _readonly_array(
-            self.weights, dtype=self.dtype, label="mixture weights", ndim=1
-        )
-        scales = _readonly_array(
-            self.noise_scales, dtype=self.dtype, label="noise covariance scales", ndim=1
-        )
-        if weights.shape != (2,) or scales.shape != (2,):
-            raise ValueError("Dual Gaussian blur requires two weights and two noise scales.")
-        _validate_mixture_weights(weights)
-        self.validate_noise_scales(weights, scales)
-        object.__setattr__(self, "weights", weights)
-        object.__setattr__(self, "noise_scales", scales)
-
-    @staticmethod
-    def validate_noise_scales(weights: NDArray, scales: NDArray) -> None:
-        """Check that the supplied positive noise scales preserve total covariance."""
-        tolerance = max(1e-10, 32 * np.finfo(scales.dtype).eps)
-        if np.any(scales <= 0) or not np.isclose(weights @ scales, 1, rtol=tolerance):
-            raise ValueError("noise mixture must preserve covariance")
-
-    def displacement_distribution(self, control, noiseless, command_noise):
-        """Add the noiseless covariance to each scaled noise component."""
-        return _gaussian_distribution(
-            noiseless, command_noise, dtype=self.dtype,
-            weights=self.weights, noise_scales=self.noise_scales,
+        return LowOrderDistribution(
+            weights=np.ones(1, dtype=self.dtype),
+            covariances=(noiseless + command_noise)[:, None],
+            dtype=self.dtype,
         )
 
 
 @dataclass(frozen=True, kw_only=True)
-class NumericalBlurModel(LoBlurModel):
+class SampledCentroidErrorBlurModel(LoBlurModel):
     """Propagate sampled centroid error through the solved loop.
 
     Attributes:
@@ -267,7 +227,7 @@ class NumericalBlurModel(LoBlurModel):
 
     def displacement_distribution(
         self, control, noiseless, command_noise,
-    ) -> NumericalLowOrderDistribution:
+    ) -> SampledCentroidErrorDistribution:
         """Propagate one angular centroid error history per NGS through the loop.
 
         Request the retained frames plus the initial settling interval. Use the
@@ -296,7 +256,7 @@ class NumericalBlurModel(LoBlurModel):
         displacements = -filter_input(
             driving.T[:, None], control.feedback, controller.gain, controller.delay
         )[:, 0, discard:].T
-        return NumericalLowOrderDistribution(
+        return SampledCentroidErrorDistribution(
             noiseless_covariance=noiseless,
             noise_displacements=displacements * u.mas,
             noise_covariance=command_noise,
@@ -428,21 +388,3 @@ def _check_prediction_covariances(
         raise ValueError("noiseless covariance is not positive semidefinite")
     LoBlurModel.validate_covariance(residual.command_noise.value, "noise_command_covariance")
     LoBlurModel.validate_covariance(residual.total.value, "total_covariance")
-
-
-def _gaussian_distribution(
-    noiseless: u.Quantity,
-    command_noise: u.Quantity,
-    *,
-    dtype: DTypeLike,
-    weights: ArrayLike = (1.0,),
-    noise_scales: ArrayLike = (1.0,),
-) -> LowOrderDistribution:
-    """Use one Gaussian by default or apply supplied noise mixture coefficients."""
-    weights = np.asarray(weights, dtype=dtype)
-    scales = np.asarray(noise_scales, dtype=dtype)
-    return LowOrderDistribution(
-        weights=weights,
-        covariances=noiseless[:, None] + scales[None, :, None, None] * command_noise,
-        dtype=dtype,
-    )

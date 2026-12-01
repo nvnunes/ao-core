@@ -123,15 +123,14 @@ See the [PSF measurement reference](stats.md) for the `ao_core.stats` API.
       members:
         - AtmosphericTiltCovarianceModel
         - CentroidErrorFourierTable
-        - DualGaussianBlurModel
         - FourierCentroidErrorBlurModel
         - FourierCentroidErrorDistribution
         - GaussianBlurModel
         - LoBlurModel
         - LowOrderDistribution
         - NgsSensingModel
-        - NumericalBlurModel
-        - NumericalLowOrderDistribution
+        - SampledCentroidErrorBlurModel
+        - SampledCentroidErrorDistribution
         - ResidualComaCovarianceModel
         - prepare_pupil_modes
 

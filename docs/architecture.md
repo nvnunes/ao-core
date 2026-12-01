@@ -40,8 +40,8 @@ formation for diffraction, and factored residual covariance for corrected
 predictions. The covariance includes the common–science command cross term
 when both stages are active.
 `ao_core.models.lo` provides analytical covariance and NGS sensing models
-and the closed-loop solve for Gaussian and numerical displacement
-distributions. Applications supply the physical inputs and evaluate the
+and the closed-loop solve for Single Gaussian, Sampled Centroid Error and
+Fourier Centroid Error displacement distributions. Applications supply the physical inputs and evaluate the
 covariance blocks at the feedback strengths returned by the solve.
 `ao_core.models.FullPsfModel` applies the resulting distribution to a supplied
 HO PSF on its detector grid. Applications own source selection, caches,

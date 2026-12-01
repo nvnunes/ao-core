@@ -69,9 +69,9 @@ def prepare_pupil_modes(
     """
     amplitude = np.array(pupil.amplitude, dtype=float, copy=True)
     if amplitude.shape[0] != amplitude.shape[1] or len(amplitude) % 2:
-        raise ValueError("HO PSF-Driven requires an even square sampled pupil")
+        raise ValueError("Analytical requires an even square sampled pupil")
     if not np.all((amplitude == 0) | (amplitude == 1)):
-        raise ValueError("HO PSF-Driven requires a binary 0/1 pupil")
+        raise ValueError("Analytical requires a binary 0/1 pupil")
     pitch = float(pupil.pitch.to_value(u.m))
     diameter = float(diameter.to_value(u.m))
     wavelength = float(phase_wavelength.to_value(u.m))
@@ -83,7 +83,7 @@ def prepare_pupil_modes(
         np.column_stack((illuminated // side, illuminated % side)) - (side - 1) / 2
     ) * pitch
     if not np.allclose(coordinates.mean(axis=0), 0, rtol=0, atol=pitch * 1e-10):
-        raise ValueError("HO PSF-Driven requires a centred pupil")
+        raise ValueError("Analytical requires a centred pupil")
     low_modes = np.column_stack((np.ones(len(coordinates)), coordinates * 4 / diameter))
     tilt = np.linalg.pinv(low_modes[:, 1:])
     tilt *= wavelength / (2 * np.pi) * 4 / diameter * _RADIANS_TO_MAS
@@ -115,7 +115,7 @@ def _detector_sampling(
     Supplied NGS image sampling is independent of this detector calibration.
     """
     if type(detector_side) is not int or detector_side < 1:
-        raise ValueError("HO PSF-Driven requires a positive integer detector window")
+        raise ValueError("Analytical requires a positive integer detector window")
     pixels_per_sample = wavelength / pupil.pitch * _RADIANS_TO_MAS / detector_pixel
     if detector_side > pixels_per_sample:
         raise ValueError("Detector window exceeds the pupil-sampling angular field")

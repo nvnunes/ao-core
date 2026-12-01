@@ -11,11 +11,10 @@ from ao_core.models import FullPsfModel
 from ao_core.models.control import FixedGainIntegrator, TipTiltControl
 from ao_core.models.lo import (
     CentroidErrorFourierTable,
-    DualGaussianBlurModel,
     FourierCentroidErrorBlurModel,
     GaussianBlurModel,
     LoBlurModel,
-    NumericalBlurModel,
+    SampledCentroidErrorBlurModel,
 )
 from ao_core.models.optics import apply_finite_fov_otfs
 
@@ -59,16 +58,11 @@ def test_numerical_blur_rejects_broadcasting_one_history_across_frames():
         yield np.random.default_rng(7).normal(size=(frames, 2))
         yield np.ones(2)
 
-    model = NumericalBlurModel(sample_noise=sample_noise, frames=32)
+    model = SampledCentroidErrorBlurModel(sample_noise=sample_noise, frames=32)
     with pytest.raises(ValueError, match="one finite real array"):
         model.displacement_distribution(
             control, np.eye(2)[None] * u.mas**2, np.eye(2) * u.mas**2,
         )
-
-
-def test_dual_gaussian_checks_weights_at_construction():
-    with pytest.raises(ValueError, match="positive mixture weights must sum to one"):
-        DualGaussianBlurModel(weights=(-1, 2), noise_scales=(1, 1))
 
 
 def test_fourier_centroid_error_blur_preserves_joint_shift_and_sign():

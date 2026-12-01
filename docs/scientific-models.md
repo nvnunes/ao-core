@@ -389,8 +389,7 @@ The blur models in `ao_core.models.lo` share the tip–tilt reconstructor,
 feedback and residual covariance calculation.
 
 - `GaussianBlurModel` uses the total covariance.
-- `DualGaussianBlurModel` takes the component weights and noise scales.
-- `NumericalBlurModel` takes a sampler for the per-star centroid errors and a
+- `SampledCentroidErrorBlurModel` takes a sampler for the per-star centroid errors and a
   retained frame count.
 - `FourierCentroidErrorBlurModel` takes one `CentroidErrorFourierTable` per
   guide star, in reconstructor order. It propagates the joint centroid-error

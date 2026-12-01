@@ -86,7 +86,7 @@ class LowOrderDistribution(_PhysicalRecord):
 
 
 @dataclass(frozen=True, kw_only=True, eq=False)
-class NumericalLowOrderDistribution(_PhysicalRecord):
+class SampledCentroidErrorDistribution(_PhysicalRecord):
     """Noiseless Gaussian motion plus a sampled angular noise distribution.
 
     Attributes:

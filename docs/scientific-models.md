@@ -475,6 +475,11 @@ lo_blur = blur_model.compute_blur(
 
 The result contains the command terms, the residual covariance, and the
 angular displacement distribution.
+Supply the unfiltered NGS–NGS and science–NGS tilt covariances in
+`CovarianceBlocks.unfiltered_tilt` to also obtain `lo_blur.error_breakdown`.
+It gives tilt anisoplanatism, temporal tilt, the HO effect on tilt and WFS
+noise as radial variance contributions in mas² at each science position.
+The temporal and HO terms can be negative.
 
 ## Full PSF Composition
 

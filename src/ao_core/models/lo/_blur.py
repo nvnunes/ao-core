@@ -20,8 +20,10 @@ from ..control import (
 from ..reconstruction import lo_reconstructor
 from ..residual import (
     TiltCommandCovariances,
+    TiltErrorBreakdown,
     TiltResidualCovariances,
     assemble_tilt_residual_covariances,
+    tilt_error_breakdown,
 )
 from ._distribution import (
     LowOrderDistribution,
@@ -96,6 +98,9 @@ class LoBlurModel(ABC):
                 NGS coma, in mas nm OPD.
             science_filtered_coma: (2*S, A*T) science tilt against filtered
                 NGS coma, in mas nm OPD.
+            unfiltered_tilt: Optional pair of NGS/NGS and science/NGS
+                covariances in mas², shaped (2*N, 2*N) and (S, 2, 2*N).
+                Supply this pair to compute the radial variance breakdown.
         """
 
         science_tilt: NDArray
@@ -104,6 +109,7 @@ class LoBlurModel(ABC):
         filtered_coma: NDArray
         filtered_tilt_coma: NDArray
         science_filtered_coma: NDArray
+        unfiltered_tilt: tuple[NDArray, NDArray] | None = None
 
     @staticmethod
     def solve_control(
@@ -162,6 +168,7 @@ class LoBlurModel(ABC):
         displacement_distribution: (
             LowOrderDistribution | SampledCentroidErrorDistribution | FourierCentroidErrorDistribution
         )
+        error_breakdown: TiltErrorBreakdown | None = None
 
     def compute_blur(
         self,
@@ -180,12 +187,24 @@ class LoBlurModel(ABC):
         terms, residual = _assemble_prediction_covariances(
             covariance_blocks, control, coma_responses, sensing_variances
         )
+        error_breakdown = None
+        if covariance_blocks.unfiltered_tilt is not None:
+            ngs_tilt, science_ngs_tilt = covariance_blocks.unfiltered_tilt
+            error_breakdown = tilt_error_breakdown(
+                control=control,
+                terms=terms,
+                residual=residual,
+                ngs_tilt=ngs_tilt,
+                science_ngs_tilt=science_ngs_tilt,
+                dtype=self.dtype,
+            )
         return self.Result(
             terms=terms,
             residual_covariance=residual,
             displacement_distribution=self.displacement_distribution(
                 control, residual.noiseless, residual.command_noise
             ),
+            error_breakdown=error_breakdown,
         )
 
     @abstractmethod

@@ -39,7 +39,23 @@ def test_rectangular_covariance_blocks_require_the_documented_axis_order():
         "sensing_variances": [0.5] * u.mas**2,
         "coma_responses": np.zeros((1, 1)),
     }
-    assert model.compute_blur(covariance_blocks=blocks, **inputs).residual_covariance.total.shape == (3, 2, 2)
+    baseline = model.compute_blur(covariance_blocks=blocks, **inputs)
+    assert baseline.residual_covariance.total.shape == (3, 2, 2)
+    assert baseline.error_breakdown is None
+    science_ngs = np.zeros((3, 2, 2))
+    science_ngs[0] = np.eye(2)
+    result = model.compute_blur(
+        covariance_blocks=replace(blocks, unfiltered_tilt=(np.eye(2), science_ngs)),
+        **inputs,
+    )
+    breakdown = result.error_breakdown
+    np.testing.assert_array_equal(breakdown.tilt_anisoplanatism.to_value(u.mas**2), [0, 4, 4])
+    np.testing.assert_array_equal(breakdown.temporal_tilt.to_value(u.mas**2), [2, -2, -2])
+    np.testing.assert_array_equal(breakdown.ho_tilt.to_value(u.mas**2), [0, 0, 0])
+    np.testing.assert_allclose(
+        breakdown.tilt_anisoplanatism + breakdown.temporal_tilt + breakdown.ho_tilt + breakdown.wfs_noise,
+        baseline.displacement_distribution.covariance.trace(axis1=-2, axis2=-1),
+    )
     with pytest.raises(ValueError, match="science_filtered_tilt must have shape"):
         model.compute_blur(
             covariance_blocks=replace(blocks, science_filtered_tilt=blocks.science_filtered_tilt.T),

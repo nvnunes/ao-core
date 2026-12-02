@@ -6,18 +6,22 @@ from dataclasses import dataclass, fields
 
 import numpy as np
 from astropy import units as u
+from numpy.typing import DTypeLike
 
 from ._field_covariance import FieldCovariance
 from ._units import _input_dtype, _PhysicalRecord, _quantity
 from ._wind_aligned import wind_aligned_tilt_covariance
+from .control import TipTiltControl
 
 __all__ = [
     "FieldCovariance",
     "TiltCommandCovariances",
+    "TiltErrorBreakdown",
     "TiltResidualCovariances",
     "assemble_tilt_residual_covariances",
     "response_covariance",
     "source_minus_correction_covariance",
+    "tilt_error_breakdown",
     "wind_aligned_tilt_covariance",
 ]
 
@@ -87,6 +91,33 @@ class TiltResidualCovariances(_PhysicalRecord):
         return self.noiseless + self.command_noise
 
 
+@dataclass(frozen=True, kw_only=True, eq=False)
+class TiltErrorBreakdown(_PhysicalRecord):
+    """Four radial variance contributions in mas², in science field order.
+
+    Attributes:
+        tilt_anisoplanatism: Residual variance for instantaneous correction.
+        temporal_tilt: Signed change from instantaneous to actual correction.
+        ho_tilt: Signed HO contribution, including its correlation with tilt.
+        wfs_noise: Variance of the command driven by WFS measurement noise.
+    """
+
+    tilt_anisoplanatism: u.Quantity
+    temporal_tilt: u.Quantity
+    ho_tilt: u.Quantity
+    wfs_noise: u.Quantity
+
+    def __post_init__(self) -> None:
+        dtype = _input_dtype(self.tilt_anisoplanatism, None)
+        shape = np.shape(self.tilt_anisoplanatism)
+        for item in fields(self):
+            name = item.name
+            values = _quantity(getattr(self, name), u.mas**2, name, 1, dtype=dtype)
+            if values.shape != shape:
+                raise ValueError("Tilt error terms must have matching science field lengths")
+            object.__setattr__(self, name, values)
+
+
 def _freeze_tilt_covariances(
     record: TiltCommandCovariances | TiltResidualCovariances,
     field_terms: tuple[str, ...],
@@ -143,6 +174,65 @@ def assemble_tilt_residual_covariances(
         ho_contribution=((ho_contribution + ho_contribution.swapaxes(-1, -2)) / 2)
         * u.mas**2,
         command_noise=command_noise,
+    )
+
+
+def tilt_error_breakdown(
+    *,
+    control: TipTiltControl,
+    terms: TiltCommandCovariances,
+    residual: TiltResidualCovariances,
+    ngs_tilt: np.ndarray,
+    science_ngs_tilt: np.ndarray,
+    dtype: DTypeLike,
+) -> TiltErrorBreakdown:
+    """Split the radial tilt variance using instantaneous correction.
+
+    Apply the delayed integrator's steady response to the same reconstructed
+    NGS measurements. The temporal term is the signed difference between
+    the actual and instantaneous residual variances.
+
+    Args:
+        control: Solved reconstructor, gains and effective feedback.
+        terms: Applied covariance terms, including unfiltered science tilt.
+        residual: Assembled atmospheric, HO and noise covariances.
+        ngs_tilt: Unfiltered NGS covariance in mas², shape (2*N, 2*N).
+        science_ngs_tilt: Unfiltered science–NGS covariance in mas², shape
+            (science, 2, 2*N). Both NGS axes interleave x and y.
+        dtype: Float32 or float64 output precision.
+
+    Returns:
+        Radial variance contributions in mas², one value per science position.
+    """
+    science_tilt = terms.science_tilt.value
+    reconstructor = control.reconstructor.value
+    axes = reconstructor.shape[1]
+    if ngs_tilt.shape != (axes, axes) or science_ngs_tilt.shape != (
+        len(science_tilt), 2, axes,
+    ):
+        raise ValueError("Unfiltered tilt covariances must match the science field and NGS")
+
+    # The delayed integrator has DC gain equal to the inverse effective feedback.
+    instantaneous = np.linalg.solve(
+        control.scalar_feedback.effective_feedback,
+        reconstructor * np.repeat(control.sensing_gains.value, 2),
+    )
+    cross = science_ngs_tilt @ instantaneous.T
+    instantaneous_residual = source_minus_correction_covariance(
+        science_tilt,
+        instantaneous @ ngs_tilt @ instantaneous.T,
+        cross,
+        cross.swapaxes(-1, -2),
+    )
+    anisoplanatism = np.maximum(0, np.trace(instantaneous_residual, axis1=-2, axis2=-1))
+    atmospheric = np.trace(residual.atmospheric_residual.value, axis1=-2, axis2=-1)
+    ho = np.trace(residual.ho_contribution.value, axis1=-2, axis2=-1)
+    noise = np.full(len(science_tilt), np.trace(residual.command_noise.value))
+    return TiltErrorBreakdown(
+        tilt_anisoplanatism=u.Quantity(anisoplanatism, u.mas**2, dtype=dtype),
+        temporal_tilt=u.Quantity(atmospheric - anisoplanatism, u.mas**2, dtype=dtype),
+        ho_tilt=u.Quantity(ho, u.mas**2, dtype=dtype),
+        wfs_noise=u.Quantity(noise, u.mas**2, dtype=dtype),
     )
 
 

@@ -177,10 +177,12 @@ See the [PSF measurement reference](stats.md) for the `ao_core.stats` API.
       members:
         - FieldCovariance
         - TiltCommandCovariances
+        - TiltErrorBreakdown
         - TiltResidualCovariances
         - assemble_tilt_residual_covariances
         - response_covariance
         - source_minus_correction_covariance
+        - tilt_error_breakdown
         - wind_aligned_tilt_covariance
 
 ::: ao_core.models.sensing

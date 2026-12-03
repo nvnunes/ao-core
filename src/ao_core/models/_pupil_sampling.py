@@ -27,7 +27,8 @@ class PupilSampling:
             diameter,
             wave,
         )
-        order, reference = settings.zernike_radial_order, settings.modal_pupil_samples
+        order = settings.full_zernike_radial_order or settings.zernike_radial_order
+        reference = settings.full_modal_pupil_samples or settings.modal_pupil_samples
         modal = make_pupil(*optics_inputs, reference, order)
         optical = optical_pupil(
             *optics_inputs, _PUPIL_SIDE, order, reference_side=reference
@@ -43,7 +44,11 @@ class PupilSampling:
             remove_science_tilt=True,
         )
         self.directional = has_directional_modal_correction(config)
-        radial, angular = settings._science_nodes(duration)
+        minimum = (
+            settings.full_min_radial_nodes or settings.science_min_radial_nodes,
+            settings.full_min_angular_nodes or settings.science_min_angular_nodes,
+        )
+        radial, angular = settings._science_nodes(duration, minimum=minimum)
         self.correction = correction = ModalHoCorrection(
             projected,
             modal,

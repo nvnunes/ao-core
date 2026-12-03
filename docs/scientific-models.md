@@ -205,12 +205,11 @@ the fitting field, and the common HO loop. Set the residual HO loop to
 unit gain with one frame of delay to apply the directional modal correction.
 The common loop sets the frame cadence.
 
-Reduced uses `ModalPupilSamples`, `SciencePupilSamples` and
-`ZernikeRadialOrder` from [Sampling Settings](#sampling-settings). It uses
-`ScienceMinRadialNodes` and `ScienceMinAngularNodes` as fixed quadrature
-sizes. Reduced restores pupil coherence using the native static OPD map. The Fourier period must
-cover the pupil and output window with an even integer number of native
-pupil samples. Both detector origins and the full-plane flux convention
+Reduced uses the pupil sizes and modal order from
+[Sampling Settings](#sampling-settings), with a fixed spatial Fourier grid.
+It restores pupil coherence using the native static OPD map. The Fourier
+period must cover the pupil and output window with an even integer number
+of native pupil samples. Both detector origins and the full-plane flux convention
 are the same as for Full. With `tilt_removal="pupil_fit"`, Reduced uses
 equal weights on illuminated native samples for static OPD and on occupied
 compact samples for atmospheric phase. Full weights the fit by pupil
@@ -316,25 +315,37 @@ uncertainty in metrics of the combined HO and LO PSF. Use
 
 ### Sampling Settings
 
-The optional `[sampling_uncertainty_model]` section maps directly to
-`config.sampling_uncertainty_model`, a `SamplingSettings` record. Both
-construction paths use the defaults below for omitted values.
+The optional `[ao_core]` INI section configures Reduced HO and sampling
+uncertainty. The Python API reads the equivalent `SamplingSettings` fields
+from `config.sampling_uncertainty_model`. Pupil sample counts are per side.
+Omitted keys use the defaults shown below.
 
 ```ini
-[sampling_uncertainty_model]
-ModalPupilSamples = 64
-SciencePupilSamples = 64
-SensingPupilSamples = 96
-ZernikeRadialOrder = 11
-SensingRadialNodes = 40
-SensingAngularNodes = 48
-ScienceMinRadialNodes = 80
-ScienceMinAngularNodes = 192
+[ao_core]
+ReducedModalPupilSamples = 64
+ReducedSciencePupilSamples = 64
+ReducedZernikeRadialOrder = 11
+ReducedRadialNodes = 80
+ReducedAngularNodes = 192
+FullModalPupilSamples = 64
+FullZernikeRadialOrder = 11
+FullMinRadialNodes = 80
+FullMinAngularNodes = 192
 ```
 
-Pupil sample counts are per side. The science node counts set the minimum
-radial and angular quadrature. The temporal calculation evaluates lags at
-the common HO and LO frame cadence.
+Reduced uses the exact node counts for the mean PSF and shares the same
+spatial grid for uncertainty. Full uses the configured modal pupil and
+Zernike order for uncertainty, with a 32 × 32 optical pupil. Its minimum
+node counts set lower bounds on the exposure-dependent spatial grid.
+
+Existing INIs with `[sampling_uncertainty_model]` retain their shared
+settings. Use one section per INI.
+
+The science Fourier period is the larger of twice the exposure and four
+pupil crossing times at the slowest nonzero wind speed. It is rounded up to whole native frames.
+For an entirely stationary atmosphere, the period is twice the exposure.
+The model derives the occupied frequency bins and evaluates the lags at
+the native frame cadence.
 
 ## Closed-Loop Low-Order Blur
 

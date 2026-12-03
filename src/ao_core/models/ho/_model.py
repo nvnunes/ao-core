@@ -587,10 +587,10 @@ class HoPsfModel:
         gain disables the science DM correction.
 
         With atmosphere present, Reduced uses four laser beacons, a common
-        HO loop, a fitting field and the modal and science grids in
-        `sampling_uncertainty_model`. Its optional science loop uses unit gain
-        and a one-frame delay on the common HO clock. It uses the original
-        sampled pupil and static OPD map, with an even Fourier period in pupil
+        HO loop, a fitting field and the Reduced grid settings. Its optional
+        science loop uses unit gain and a one-frame delay on the common HO
+        clock. It uses the original sampled pupil and static OPD map, with an
+        even Fourier period in pupil
         samples. With ``tilt_removal="pupil_fit"``, Reduced fits tilt with
         equal sample weights. Full weights the fit by pupil intensity.
         Both models share the diffraction-only calculation.

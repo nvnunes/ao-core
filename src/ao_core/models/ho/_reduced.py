@@ -51,8 +51,8 @@ def prepare_reduced(config, period, wavelength, image_side):
     atmosphere = projected.atmosphere
     settings = config.sampling_uncertainty_model
     radial, angular = (
-        settings.science_min_radial_nodes,
-        settings.science_min_angular_nodes,
+        settings.reduced_radial_nodes or settings.science_min_radial_nodes,
+        settings.reduced_angular_nodes or settings.science_min_angular_nodes,
     )
     diameter = config.telescope.diameter.to_value(u.m)
     inputs = (
@@ -62,9 +62,9 @@ def prepare_reduced(config, period, wavelength, image_side):
         diameter,
         wavelength,
     )
-    reference_side = settings.modal_pupil_samples
-    science_side = settings.science_pupil_samples
-    order = settings.zernike_radial_order
+    reference_side = settings.reduced_modal_pupil_samples or settings.modal_pupil_samples
+    science_side = settings.reduced_science_pupil_samples or settings.science_pupil_samples
+    order = settings.reduced_zernike_radial_order or settings.zernike_radial_order
     modal = make_pupil(*inputs, reference_side, order)
     optical = optical_pupil(*inputs, science_side, order, reference_side=reference_side)
     optics = CompactPupilOptics(

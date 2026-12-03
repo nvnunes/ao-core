@@ -25,6 +25,49 @@ from ao_core.models.config import (
 from ao_core.models.uncertainty import SamplingSettings
 
 
+def test_ao_core_ini_uses_explicit_mode_settings():
+    parser = parse_ini(
+        """[ao_core]
+ReducedModalPupilSamples = 48
+ReducedSciencePupilSamples = 32
+ReducedZernikeRadialOrder = 7
+ReducedRadialNodes = 80
+ReducedAngularNodes = 96
+FullModalPupilSamples = 96
+FullZernikeRadialOrder = 9
+FullMinRadialNodes = 168
+FullMinAngularNodes = 224
+"""
+    )
+    assert Configuration.from_ini(parser).sampling_uncertainty_model == SamplingSettings(
+        reduced_modal_pupil_samples=48,
+        reduced_science_pupil_samples=32,
+        reduced_zernike_radial_order=7,
+        reduced_radial_nodes=80,
+        reduced_angular_nodes=96,
+        full_modal_pupil_samples=96,
+        full_zernike_radial_order=9,
+        full_min_radial_nodes=168,
+        full_min_angular_nodes=224,
+    )
+
+
+@pytest.mark.parametrize(
+    ("ini", "error"),
+    [
+        ("[ao_core]\nModalPupilSamples = 48", "Unknown .*ModalPupilSamples"),
+        ("[ao_core]\nSensingPupilSamples = 96", "Unknown .*SensingPupilSamples"),
+        ("[ao_core]\nFullMinRadialNodes = 2.5", "FullMinRadialNodes must be an integer"),
+        ("[ao_core]\nReducedAngularNodes = 0", "reduced_angular_nodes"),
+        ("[ao_core]\nFullZernikeRadialOrder = 6", "full_zernike_radial_order"),
+        ("[ao_core]\n[sampling_uncertainty_model]", "Use either"),
+    ],
+)
+def test_ao_core_ini_rejects_invalid_mode_settings(ini, error):
+    with pytest.raises(ValueError, match=error):
+        Configuration.from_ini(parse_ini(ini))
+
+
 def test_file_and_direct_inputs_agree(tmp_path):
     path = tmp_path / "system.ini"
     path.write_text(

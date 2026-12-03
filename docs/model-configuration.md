@@ -91,6 +91,15 @@ determine the inputs and defaults required by their model.
   The decoder checks for Shack–Hartmann sensing, mean-slope removal, and
   zero injected HO noise. It accepts `[telescope] extraErrorNm` only at zero.
   See the [high-order PSF guide](scientific-models.md#high-order-psfs).
+- `[DM] PathInfGeometry` and `[DM_science] PathInfGeometry` each specify an
+  optional calibrated mirror geometry in an NPZ or FITS file. Resolve relative
+  paths from the INI directory. A mirror with no file uses nominal geometry.
+  The `SurfaceGeometry` spelling is also accepted.
+- `[telescope] StaticOPDSampling` selects `resampled` or `original_map` for
+  spatially varying aberration. `[sensor_science] DetectorOrigin` selects
+  `fft` (the default) or `geometric`. Optional `[atmosphere]` refractivity
+  inputs are `AirTemperature` in K, `AirPressure` in Pa, `RelativeHumidity`
+  in percent, and the Boolean `CiddorCompressibility`.
 
 ## Extending Configuration
 

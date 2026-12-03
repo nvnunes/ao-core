@@ -7,10 +7,12 @@ from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from functools import partial
 from numbers import Real
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol
 
 import numpy as np
 from astropy import units as u
+from astropy.io import fits
 from scipy.ndimage import affine_transform
 
 from ao_core.stats import PsfMetadata
@@ -18,7 +20,7 @@ from ao_core.stats import PsfMetadata
 if TYPE_CHECKING:
     from torch import Tensor
 
-from ...io.ini import IniSource
+from ...io.ini import IniSource, resolve_ini_path
 from .._physical_config import _read_loop, _read_mirrors
 from .._units import _PhysicalRecord, _quantity
 from ..config import Configuration, LoopConfig
@@ -283,6 +285,49 @@ def _validate_ho_lookup(result, positions, wavelength, label):
         raise ValueError(f"{label} HO lookup wavelength differs from the request")
 
 
+def _read_mirror_geometry(ini_source, section, mirror_count, pupil):
+    parser = ini_source.parser
+    key = "SurfaceGeometry" if parser.has_option(section, "SurfaceGeometry") else "PathInfGeometry"
+    raw_path = parser.get(section, key, fallback="").strip().strip("'\"")
+    if not raw_path:
+        return (None,) * mirror_count
+    if mirror_count != 1:
+        raise ValueError(f"[{section}] {key} requires exactly one mirror")
+    path = Path(raw_path).expanduser()
+    if ini_source.path is None and not path.is_absolute():
+        raise ValueError(f"An INI path is required for relative {section}.{key}")
+    path = resolve_ini_path(raw_path, source=ini_source.path or path, label=f"{section}.{key}")
+    if path.suffix.lower() == ".npz":
+        with np.load(path) as data:
+            geometry = MirrorGeometry(
+                actuator_axis=data["axis_m"] * u.m,
+                valid_mask=data["valid_actuators"].astype(bool),
+                pupil_x=data["pupil_x_m"] * u.m,
+                pupil_y=data["pupil_y_m"] * u.m,
+                pupil_mask=data["pupil_mask"],
+                fit_cutoff=float(data["fit_cutoff"]),
+            )
+    elif path.suffix.lower() == ".fits":
+        if pupil is None:
+            raise ValueError(f"{section}.{key} requires a resolved pupil")
+        with fits.open(path) as data:
+            axis = data["ACTUATOR_AXIS"].data * u.m
+            valid = data["VALID_ACTUATORS"].data.astype(bool)
+            x = data["PUPIL_X"].data * u.m
+            y = data["PUPIL_Y"].data * u.m
+        padding = (np.array([len(y), len(x)]) - pupil.amplitude.shape) // 2
+        geometry = MirrorGeometry(
+            actuator_axis=axis,
+            valid_mask=valid,
+            pupil_x=x,
+            pupil_y=y,
+            pupil_mask=np.pad(pupil.amplitude, [(int(p), int(p)) for p in padding]),
+        )
+    else:
+        raise ValueError(f"{section}.{key} must reference an NPZ or FITS file")
+    return (geometry,)
+
+
 def decode_ho_psf(ini_source: IniSource, config: Configuration) -> HoPsfConfiguration:
     """Extend the shared INI configuration with the HO model settings.
 
@@ -292,8 +337,8 @@ def decode_ho_psf(ini_source: IniSource, config: Configuration) -> HoPsfConfigur
     comes from [DM_science] and the residual high-order loop from [RTC_science].
     When present, [sensor_HO] WfsType must be Shack-Hartmann,
     RemoveMeanSlopes must be true, and NoiseVariance must be zero.
-    [telescope] extraErrorNm must also be zero. Select the detector origin
-    and supply resolved calibration on the returned record.
+    [telescope] extraErrorNm must also be zero. Read optional mirror geometry,
+    static OPD sampling, detector origin and refractivity settings from the INI.
     """
     parser = ini_source.parser
     section = "sensor_HO"
@@ -310,12 +355,34 @@ def decode_ho_psf(ini_source: IniSource, config: Configuration) -> HoPsfConfigur
     tilt_removal = parser.get(section, "TipTiltRemoval", fallback="none").strip()
     if tilt_removal.startswith(("'", '"')) and tilt_removal.endswith(tilt_removal[0]):
         tilt_removal = tilt_removal[1:-1]
+    geometries = _read_mirror_geometry(
+        ini_source, "DM", len(config.mirrors) - len(science_dms), config.pupil
+    ) + _read_mirror_geometry(ini_source, "DM_science", len(science_dms), config.pupil)
+    options = {}
+    for key, name, unit in (
+        ("AirTemperature", "air_temperature", u.K),
+        ("AirPressure", "air_pressure", u.Pa),
+        ("RelativeHumidity", "relative_humidity", u.percent),
+    ):
+        value = parser.getfloat("atmosphere", key, fallback=None)
+        if value is not None:
+            options[name] = value * unit
+    if parser.has_option("atmosphere", "CiddorCompressibility"):
+        options["ciddor_compressibility"] = parser.getboolean("atmosphere", "CiddorCompressibility")
     return HoPsfConfiguration.from_config(
         config,
         inversion_floor=inversion_floor,
         estimator_regularization=regularization,
         tilt_removal=tilt_removal,
+        mirror_geometries=geometries if any(geometries) else (),
+        static_opd_sampling=parser.get(
+            "telescope", "StaticOPDSampling", fallback=""
+        ).strip().strip("'\"") or None,
+        detector_origin=parser.get(
+            "sensor_science", "DetectorOrigin", fallback="fft"
+        ).strip().strip("'\""),
         residual_high_order_loop=_read_loop(parser, "HO", "RTC_science"),
+        **options,
     )
 
 

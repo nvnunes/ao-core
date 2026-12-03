@@ -4,6 +4,7 @@ from weakref import ref
 import numpy as np
 import pytest
 from astropy import units as u
+from astropy.io import fits
 
 from ao_core.models.config import (
     AtmosphereConfig,
@@ -1006,6 +1007,51 @@ def test_decode_science_dm_and_residual_loop(tmp_path):
     assert configured.residual_high_order_loop.frame_rate is None
     assert configured.residual_high_order_loop.gain == 1 * u.one
     assert configured.residual_high_order_loop.delay_frames == 1
+
+
+def test_decode_calibrated_ho_optics(tmp_path):
+    ini = tmp_path / "system.ini"
+    ini.write_text(
+        "[telescope]\nTelescopeDiameter = 4.0\nResolution = 4\n"
+        "StaticOPDSampling = 'original_map'\n"
+        "[sensor_science]\nDetectorOrigin = 'geometric'\n"
+        "[atmosphere]\nAirTemperature = 288.15\nAirPressure = 101325\n"
+        "RelativeHumidity = 20\nCiddorCompressibility = False\n"
+        "[DM]\nNumberActuators = [2]\nSurfaceGeometry = 'common.npz'\n"
+        "[DM_science]\nNumberActuators = [2]\nPathInfGeometry = 'science.fits'\n"
+    )
+    axis = np.array([-1.0, 1.0])
+    coordinates = np.arange(6, dtype=float) - 2.5
+    valid = np.array([[True, True], [False, True]])
+    np.savez(
+        tmp_path / "common.npz",
+        axis_m=axis,
+        valid_actuators=valid,
+        pupil_x_m=coordinates,
+        pupil_y_m=coordinates,
+        pupil_mask=np.ones((6, 6)),
+        fit_cutoff=1e-4,
+    )
+    fits.HDUList([
+        fits.PrimaryHDU(),
+        fits.ImageHDU(axis, name="ACTUATOR_AXIS"),
+        fits.ImageHDU(valid.astype(np.uint8), name="VALID_ACTUATORS"),
+        fits.ImageHDU(coordinates, name="PUPIL_X"),
+        fits.ImageHDU(coordinates, name="PUPIL_Y"),
+    ]).writeto(tmp_path / "science.fits")
+
+    config = load_ao_configuration(ini, decode=decode_ho_psf)
+    assert config.static_opd_sampling == "original_map"
+    assert config.detector_origin == "geometric"
+    assert config.air_temperature == 288.15 * u.K
+    assert config.air_pressure == 101325 * u.Pa
+    assert config.relative_humidity == 20 * u.percent
+    assert not config.ciddor_compressibility
+    common, science = config.mirror_geometries
+    np.testing.assert_array_equal(common.valid_mask, valid)
+    assert common.fit_cutoff == 1e-4
+    np.testing.assert_array_equal(science.pupil_x.to_value(u.m), coordinates)
+    np.testing.assert_array_equal(science.pupil_mask, np.pad(config.pupil.amplitude, 1))
 
 
 @pytest.mark.parametrize("sampling", ["resampled", "original_map"])

@@ -116,23 +116,48 @@ See the [PSF measurement reference](stats.md) for the `ao_core.stats` API.
 ::: ao_core.models
     options:
       members:
+        - FullPsfInputs
         - FullPsfModel
+        - FullPsfOutput
+        - FullPsfRequest
+        - FullPsfPrediction
+        - FullPsfUncertainty
+
+::: ao_core.models.ScienceHoLookup
+    options:
+      members:
+        - __call__
+
+::: ao_core.models.NgsHoLookup
+    options:
+      members:
+        - __call__
 
 ::: ao_core.models.lo
     options:
       members:
         - AtmosphericTiltCovarianceModel
         - CentroidErrorFourierTable
+        - FilteredLoCovariances
         - FourierCentroidErrorBlurModel
         - FourierCentroidErrorDistribution
         - GaussianBlurModel
         - LoBlurModel
+        - LoBlurRequest
+        - LoInputProvider
+        - LoInputs
+        - LoSensingDiagnostics
+        - LoSensingSettings
         - LowOrderDistribution
+        - NgsHoMetrics
         - NgsSensingModel
+        - NormalizedCentroidErrorFourierTable
         - SampledCentroidErrorBlurModel
         - SampledCentroidErrorDistribution
         - ResidualComaCovarianceModel
+        - centroid_noise_frames
         - prepare_pupil_modes
+        - solve_supplied_lo
 
 ::: ao_core.models.exposure
     options:
@@ -204,9 +229,9 @@ See the [PSF measurement reference](stats.md) for the `ao_core.stats` API.
     options:
       members:
         - FastSettings
+        - LegacySamplingUncertaintyModel
         - MeanPsf
         - SamplingSettings
-        - SamplingUncertaintyModel
         - UncertaintyDiagnostics
         - UncertaintyMetricPrediction
         - UncertaintyModelSettings

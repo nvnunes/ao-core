@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
+from enum import Enum, auto
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 from astropy import units as u
@@ -17,6 +18,8 @@ from ..control import (
     filter_input,
     integrator_transition,
 )
+from ..ho import HoPsfConfiguration
+from ..ho._model import NgsHoLookup, _lookup_ngs_ho
 from ..reconstruction import lo_reconstructor
 from ..residual import (
     TiltCommandCovariances,
@@ -36,24 +39,256 @@ from ._fourier_centroid_error import (
     _noise_covariance,
 )
 
+if TYPE_CHECKING:
+    from ._supplied import LoInputProvider
+
+_ONE_NGS_NOISE_FRAMES = 2**20
+_MULTI_NGS_NOISE_FRAMES = 2**18
+
+
+def centroid_noise_frames(num_ngs=None):
+    """Return the draw count for one asterism or the largest supported count."""
+    if num_ngs is None:
+        return max(_ONE_NGS_NOISE_FRAMES, _MULTI_NGS_NOISE_FRAMES)
+    return _ONE_NGS_NOISE_FRAMES if num_ngs == 1 else _MULTI_NGS_NOISE_FRAMES
+
 
 @dataclass(frozen=True, kw_only=True)
-class LoBlurModel(ABC):
-    """Solve closed-loop tilt and form an angular displacement distribution.
+class LoSensingSettings:
+    """Analytical sensing settings for `LoBlurModel`, independent of the PSF variant.
 
-    Use `solve_control()` before obtaining the covariance blocks at its
-    scalar feedback strengths. Then use `compute_blur()` to contract those
-    blocks and form the distribution.
-
-    Attributes:
-        dtype: Float32 or float64 precision for the output distribution.
-            The controller determines the calculation precision.
+    Displacements are in mas. The optional design prior is in mas² with
+    interleaved guide-star x/y coordinates. The multiplier applies when
+    calculating that prior from the guide images.
     """
 
-    dtype: DTypeLike = np.float32
+    one_ngs_displacements: tuple[float, ...] = (0, 10, 30, 50, 70)
+    multi_ngs_displacements: tuple[float, ...] = (20, 40)
+    reconstructor_noise_variance_multiplier: float = 1.0
+    reconstructor_noise_covariance: u.Quantity | None = None
+    noise_model: Literal["gaussian", "sampled", "fourier"] | None = None
 
     def __post_init__(self):
-        object.__setattr__(self, "dtype", validate_float_dtype(self.dtype))
+        multiplier = self.reconstructor_noise_variance_multiplier
+        if not np.isfinite(multiplier) or multiplier <= 0:
+            raise ValueError("The reconstructor noise multiplier must be positive")
+        if self.noise_model not in (None, "gaussian", "sampled", "fourier"):
+            raise ValueError(
+                "Analytical LO noise_model must be gaussian, sampled or fourier"
+            )
+        for name in ("one_ngs_displacements", "multi_ngs_displacements"):
+            object.__setattr__(self, name, tuple(getattr(self, name)))
+
+
+@dataclass(frozen=True, kw_only=True)
+class LoSensingDiagnostics:
+    """Calculated guide images and measured values in guide-star order."""
+
+    psfs: tuple[NDArray, ...]
+    pixel_scale: u.Quantity
+    centroid_scale: u.Quantity
+    photons_per_frame: u.Quantity
+    gains: u.Quantity
+    variances: u.Quantity
+    coma_responses: u.Quantity
+    noise_prior: u.Quantity
+    fwhm: u.Quantity
+    ee: u.Quantity
+
+
+@dataclass(frozen=True, kw_only=True)
+class LoBlurRequest:
+    """A resolved configuration for one analytical LO blur prediction."""
+
+    config: HoPsfConfiguration
+    settings: LoSensingSettings = field(default_factory=LoSensingSettings)
+    ngs_ho: NgsHoLookup | None = None
+    error_breakdown: bool = False
+    sensing_diagnostics: bool = False
+
+    def __post_init__(self):
+        if not isinstance(self.config, HoPsfConfiguration):
+            raise TypeError("config must be a HoPsfConfiguration")
+        if not isinstance(self.settings, LoSensingSettings):
+            raise TypeError("settings must be LoSensingSettings")
+
+
+class _LoOutput(Enum):
+    SAMPLING_INPUTS = auto()
+
+
+@dataclass(frozen=True, kw_only=True)
+class LoBlurModel:
+    """Solve closed-loop tilt and form an angular displacement distribution.
+
+    Use `predict()` with a resolved analytical configuration. The model
+    selects Gaussian displacement for Reduced and sampled centroid errors
+    for Full. The backend and precision control the analytical path.
+
+    Applications supplying covariance blocks solve the controller first with
+    `solve_control()`. Use its scalar feedback strengths to obtain the
+    blocks, then pass them to a blur implementation's `compute_blur()`.
+    On that path, `dtype` selects the output distribution precision.
+    """
+
+    model: Literal["full", "reduced"] = "full"
+    backend: Literal["cpu", "mps"] = "cpu"
+    precision: Literal["float64", "float32"] | None = None
+    dtype: DTypeLike = None
+    _analytical: object = field(init=False, compare=False, repr=False, default=None)
+
+    def __post_init__(self):
+        if self.model not in ("full", "reduced"):
+            raise ValueError("LO blur model must be 'full' or 'reduced'")
+        if self.backend not in ("cpu", "mps"):
+            raise ValueError("LO blur backend must be 'cpu' or 'mps'")
+        explicit = self.dtype if self.precision is None else self.precision
+        if explicit is None:
+            explicit = np.float32 if self.backend == "mps" else np.float64
+        dtype = validate_float_dtype(explicit)
+        if self.backend == "mps" and dtype != np.dtype(np.float32):
+            raise ValueError("LO blur backend='mps' requires precision='float32'")
+        object.__setattr__(self, "dtype", dtype)
+        if type(self) is LoBlurModel:
+            object.__setattr__(self, "precision", dtype.name)
+
+    def predict(self, request: LoBlurRequest) -> LoBlurModel.Result:
+        """Predict analytical LO displacement at the configured science directions.
+
+        Reduced uses Gaussian displacement. Full samples centroid errors
+        through the solved feedback controller. A sequential predictor
+        retains the most recent resolved guide measurements and loop.
+        """
+        if type(self) is not LoBlurModel:
+            raise TypeError("Use LoBlurModel for configuration-based prediction")
+        result, _ = self._predict(request)
+        return result
+
+    def _predict(
+        self,
+        request: LoBlurRequest,
+        *,
+        provider: LoInputProvider | None = None,
+        requested_outputs: tuple[_LoOutput, ...] = (),
+    ):
+        if not isinstance(request, LoBlurRequest):
+            raise TypeError("request must be a LoBlurRequest")
+        if provider is not None:
+            return self._predict_precomputed(request, provider, requested_outputs)
+        return self._predict_analytical(request, requested_outputs=requested_outputs)
+
+    def _predict_precomputed(self, request, provider, requested_outputs):
+        from ._supplied import _solve_supplied_lo
+
+        config = request.config
+        guide = config.low_order_sources
+        if guide is None or guide.directions is None or guide.magnitudes is None:
+            raise ValueError("Supplied LO inputs require guide positions and magnitudes")
+        result, fitted = _solve_supplied_lo(
+            provider,
+            ngs_positions=guide.directions,
+            ngs_magnitudes=guide.magnitudes,
+            science_positions=config.science_sources.directions,
+            dtype=self.dtype,
+            error_breakdown=request.error_breakdown,
+        )
+        if _LoOutput.SAMPLING_INPUTS not in requested_outputs:
+            return result, None
+
+        from ._analytical import (
+            _LoSamplingInputs,
+            _prepare_lo_atmosphere_and_pupil,
+            _residual_coma_model,
+        )
+        from ._optics import _COMA_ORDERS
+
+        if fitted.coma_responses.shape[1] > len(_COMA_ORDERS):
+            raise ValueError("Sampling uncertainty supports coma orders 3, 5 and 7")
+        control = result.control
+        controller = control.controller
+        frame_rate = controller.dtype.type(config.low_order_loop.frame_rate.to_value(u.Hz))
+        if controller.frame_rate.to_value(u.Hz) != frame_rate:
+            raise ValueError("Sampling uncertainty requires the fitted LO controller frame rate")
+        atmosphere, pupil = _prepare_lo_atmosphere_and_pupil(config)
+        sampling = _LoSamplingInputs(
+            control=control,
+            coma=_residual_coma_model(config, controller, atmosphere, pupil),
+            stars=guide.directions.to_value(u.arcsec),
+            variances=fitted.sensing_variances,
+            coma_responses=fitted.coma_responses,
+        )
+        return result, sampling
+
+    def _predict_analytical(self, request, *, requested_outputs):
+        from ._analytical import _AnalyticalLoGeometry, _PreparedAnalyticalLo
+
+        config = request.config
+        if request.ngs_ho is not None:
+            config = _lookup_ngs_ho(config, request.ngs_ho)
+        if config.science_sources is None or config.science_sources.directions is None:
+            raise ValueError("LO blur requires science field directions")
+        state = self._analytical
+        settings = request.settings
+        if state is None or state.cache_key != _PreparedAnalyticalLo.key(
+            config, settings, request.sensing_diagnostics
+        ):
+            geometry = None if state is None else state.geometry
+            if geometry is not None and geometry.cache_key != _AnalyticalLoGeometry.key(
+                config, settings
+            ):
+                geometry = None
+            object.__setattr__(self, "_analytical", None)
+            del state
+            state = _PreparedAnalyticalLo(
+                config,
+                self.model,
+                self.backend,
+                self.precision,
+                geometry=geometry,
+                settings=settings,
+                diagnostics=request.sensing_diagnostics,
+            )
+            object.__setattr__(self, "_analytical", state)
+        mode = settings.noise_model or (
+            "gaussian" if self.model == "reduced" else "sampled"
+        )
+        frames = centroid_noise_frames(len(state.stars))
+        if mode == "gaussian":
+            blur = GaussianBlurModel(dtype=self.dtype)
+        elif mode == "fourier":
+            tables = tuple(
+                CentroidErrorFourierTable.from_samples(
+                    draws * u.mas,
+                    fft_side=2048,
+                    frequency_band=0.025 / u.mas,
+                )
+                for draws in state.sample_noise(frames)
+            )
+            blur = FourierCentroidErrorBlurModel(dtype=self.dtype, tables=tables)
+        else:
+            blur = SampledCentroidErrorBlurModel(
+                dtype=self.dtype,
+                sample_noise=state.sample_noise,
+                frames=frames,
+            )
+        blocks = state.covariances.filtered_covariances(
+            state.stars,
+            config.science_sources.directions.to_value(u.arcsec),
+            state.control.scalar_feedback.strengths,
+            error_breakdown=request.error_breakdown,
+        )
+        result = blur.compute_blur(
+            control=state.control,
+            covariance_blocks=blocks,
+            sensing_variances=state.variances,
+            coma_responses=state.coma_responses,
+        )
+        if request.sensing_diagnostics:
+            result = replace(result, sensing=state.sensing_diagnostics)
+        sampling = (
+            state.sampling_inputs() if _LoOutput.SAMPLING_INPUTS in requested_outputs else None
+        )
+        return result, sampling
 
     @staticmethod
     def validate_covariance(matrix: NDArray, name: str) -> None:
@@ -61,7 +296,9 @@ class LoBlurModel(ABC):
         tolerance = max(1e-10, 32 * np.finfo(matrix.dtype).eps)
         if (
             not np.isfinite(matrix).all()
-            or not np.allclose(matrix, matrix.swapaxes(-1, -2), rtol=tolerance, atol=1e-8)
+            or not np.allclose(
+                matrix, matrix.swapaxes(-1, -2), rtol=tolerance, atol=1e-8
+            )
             or np.linalg.eigvalsh(matrix).min() < -1e-8
         ):
             raise ValueError(f"{name} must be symmetric positive semidefinite")
@@ -77,7 +314,6 @@ class LoBlurModel(ABC):
         ngs_covariance: u.Quantity
         centre_ngs_covariance: u.Quantity
         noise_prior: u.Quantity
-
 
     @dataclass(frozen=True, kw_only=True, eq=False)
     class CovarianceBlocks:
@@ -166,9 +402,13 @@ class LoBlurModel(ABC):
         terms: TiltCommandCovariances
         residual_covariance: TiltResidualCovariances
         displacement_distribution: (
-            LowOrderDistribution | SampledCentroidErrorDistribution | FourierCentroidErrorDistribution
+            LowOrderDistribution
+            | SampledCentroidErrorDistribution
+            | FourierCentroidErrorDistribution
         )
         error_breakdown: TiltErrorBreakdown | None = None
+        control: TipTiltControl | None = None
+        sensing: LoSensingDiagnostics | None = None
 
     def compute_blur(
         self,
@@ -205,22 +445,31 @@ class LoBlurModel(ABC):
                 control, residual.noiseless, residual.command_noise
             ),
             error_breakdown=error_breakdown,
+            control=control,
         )
 
-    @abstractmethod
     def displacement_distribution(
         self, control: TipTiltControl, noiseless: u.Quantity, command_noise: u.Quantity
-    ) -> LowOrderDistribution | SampledCentroidErrorDistribution | FourierCentroidErrorDistribution:
+    ) -> (
+        LowOrderDistribution
+        | SampledCentroidErrorDistribution
+        | FourierCentroidErrorDistribution
+    ):
         """Form the blur from a solved or restored loop.
 
         Supply noiseless (science, 2, 2) and command-noise (2, 2)
         covariances in angular-squared units.
         """
+        raise TypeError(
+            "Use predict() or select a displacement model for a solved loop."
+        )
 
 
 @dataclass(frozen=True, kw_only=True)
 class GaussianBlurModel(LoBlurModel):
     """Represent the combined residual as one centred Gaussian."""
+
+    dtype: DTypeLike = np.float32
 
     def displacement_distribution(self, control, noiseless, command_noise):
         """Form a Gaussian with the total residual covariance."""
@@ -241,11 +490,16 @@ class SampledCentroidErrorBlurModel(LoBlurModel):
         frames: Number of retained frames after the loop settles.
     """
 
+    dtype: DTypeLike = np.float32
+
     sample_noise: Callable[[int], Iterable[NDArray]]
     frames: int
 
     def displacement_distribution(
-        self, control, noiseless, command_noise,
+        self,
+        control,
+        noiseless,
+        command_noise,
     ) -> SampledCentroidErrorDistribution:
         """Propagate one angular centroid error history per NGS through the loop.
 
@@ -270,7 +524,9 @@ class SampledCentroidErrorBlurModel(LoBlurModel):
                 or error.dtype.kind not in "fiu"
                 or not np.isfinite(error).all()
             ):
-                raise ValueError("Supply one finite real array of shape (frames, 2) in mas per NGS.")
+                raise ValueError(
+                    "Supply one finite real array of shape (frames, 2) in mas per NGS."
+                )
             driving += error @ block.T
         displacements = -filter_input(
             driving.T[:, None], control.feedback, controller.gain, controller.delay
@@ -293,21 +549,30 @@ class FourierCentroidErrorBlurModel(LoBlurModel):
             when the distribution is rendered.
     """
 
+    dtype: DTypeLike = np.float32
+
     tables: tuple[CentroidErrorFourierTable, ...]
 
     def __post_init__(self):
         super().__post_init__()
         tables = tuple(self.tables)
-        if not tables or not all(isinstance(table, CentroidErrorFourierTable) for table in tables):
+        if not tables or not all(
+            isinstance(table, CentroidErrorFourierTable) for table in tables
+        ):
             raise TypeError("Supply one CentroidErrorFourierTable per guide star.")
         object.__setattr__(self, "tables", tables)
 
     def displacement_distribution(
-        self, control, noiseless, command_noise,
+        self,
+        control,
+        noiseless,
+        command_noise,
     ) -> FourierCentroidErrorDistribution:
         """Form the noise law from the actual loop and target covariance in mas²."""
         if len(self.tables) != len(control.reconstructor_blocks):
-            raise ValueError("Supply one centroid-error Fourier table per reconstructor block.")
+            raise ValueError(
+                "Supply one centroid-error Fourier table per reconstructor block."
+            )
         target = _noise_covariance(command_noise, "command_noise")
         return FourierCentroidErrorDistribution(
             noiseless_covariance=noiseless,
@@ -351,10 +616,14 @@ def _assemble_prediction_covariances(
         signals, 2, coma_axes
     )
     filtered_tilt = covariance.filtered_tilt.reshape(signals, 2, signals, 2)
-    filtered_coma = covariance.filtered_coma.reshape(signals, coma_axes, signals, coma_axes)
+    filtered_coma = covariance.filtered_coma.reshape(
+        signals, coma_axes, signals, coma_axes
+    )
     tilt_coma = covariance.filtered_tilt_coma.reshape(signals, 2, signals, coma_axes)
     science_tilt = covariance.science_filtered_tilt.reshape(science, 2, signals, 2)
-    science_coma = covariance.science_filtered_coma.reshape(science, 2, signals, coma_axes)
+    science_coma = covariance.science_filtered_coma.reshape(
+        science, 2, signals, coma_axes
+    )
 
     dtype = control.reconstructor.dtype
     atmospheric_command = np.zeros((2, 2), dtype=dtype)
@@ -405,5 +674,7 @@ def _check_prediction_covariances(
         LoBlurModel.validate_covariance(covariance.value, name)
     if np.linalg.eigvalsh(residual.noiseless.value).min() < -1e-8:
         raise ValueError("noiseless covariance is not positive semidefinite")
-    LoBlurModel.validate_covariance(residual.command_noise.value, "noise_command_covariance")
+    LoBlurModel.validate_covariance(
+        residual.command_noise.value, "noise_command_covariance"
+    )
     LoBlurModel.validate_covariance(residual.total.value, "total_covariance")

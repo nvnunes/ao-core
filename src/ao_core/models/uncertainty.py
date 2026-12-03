@@ -40,9 +40,9 @@ from .sensing import (
 
 __all__ = [
     "FastSettings",
+    "LegacySamplingUncertaintyModel",
     "MeanPsf",
     "SamplingSettings",
-    "SamplingUncertaintyModel",
     "UncertaintyDiagnostics",
     "UncertaintyMetricPrediction",
     "UncertaintyModelSettings",
@@ -586,7 +586,7 @@ class _PreparedGrid:
         return lags
 
 
-class SamplingUncertaintyModel:
+class LegacySamplingUncertaintyModel:
     """Predict finite-exposure sampling uncertainty on CPU or Metal.
 
     CPU calculations use float64. Metal uses float32 for its documented

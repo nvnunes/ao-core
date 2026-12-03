@@ -1,5 +1,22 @@
 """Shared scientific components for adaptive optics."""
 
-from ._full_psf import FullPsfModel
+from ._full_psf import (
+    FullPsfInputs,
+    FullPsfModel,
+    FullPsfOutput,
+    FullPsfPrediction,
+    FullPsfRequest,
+    FullPsfUncertainty,
+)
+from .ho._model import NgsHoLookup, ScienceHoLookup
 
-__all__ = ["FullPsfModel"]
+__all__ = [
+    "FullPsfInputs",
+    "FullPsfModel",
+    "FullPsfOutput",
+    "FullPsfPrediction",
+    "FullPsfRequest",
+    "FullPsfUncertainty",
+    "NgsHoLookup",
+    "ScienceHoLookup",
+]

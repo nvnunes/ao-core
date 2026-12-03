@@ -456,10 +456,14 @@ class NaturalGuideStar(_PhysicalRecord):
     Attributes:
         position: Cartesian (x, y) angular offsets in the shared field frame.
         flux: Positive effective incident photon rate at the NGS sensor.
+        ho_psf: Optional geometrically centred HO image in incident-photon fractions.
+        ho_pixel_scale: Angular pixel scale for the supplied HO image.
     """
 
     position: u.Quantity
     flux: u.Quantity
+    ho_psf: np.ndarray | None = None
+    ho_pixel_scale: u.Quantity | None = None
 
     def __post_init__(self):
         position = _quantity(self.position, u.arcsec, "position", 1)
@@ -470,6 +474,34 @@ class NaturalGuideStar(_PhysicalRecord):
             self, "flux", _quantity(self.flux, u.photon / u.s, "flux", 0)
         )
         _positive(self, "flux")
+
+        image = self.ho_psf
+        if (image is None) != (self.ho_pixel_scale is None):
+            raise ValueError("Supply the NGS HO PSF with its pixel scale")
+        if image is not None:
+            image = np.asarray(image)
+            if image.dtype.kind not in "fiu":
+                raise ValueError("NGS HO PSF pixels must be real numbers")
+            image = np.asarray(image, dtype=np.float64)
+            if (
+                image.ndim != 2
+                or image.shape[0] != image.shape[1]
+                or len(image) < 3
+                or not np.isfinite(image).all()
+                or np.any(image < 0)
+                or not 0 < image.sum() <= 1 + 1e-6
+            ):
+                raise ValueError(
+                    "NGS HO PSF must be square and incident-flux normalized"
+                )
+            image = np.frombuffer(image.tobytes(), dtype=image.dtype).reshape(
+                image.shape
+            )
+            scale = _quantity(self.ho_pixel_scale, u.mas / u.pix, "ho_pixel_scale", 0)
+            if scale.value <= 0:
+                raise ValueError("NGS HO PSF pixel scale must be positive")
+            object.__setattr__(self, "ho_psf", image)
+            object.__setattr__(self, "ho_pixel_scale", scale)
 
 
 @dataclass(frozen=True, kw_only=True, eq=False)
@@ -544,7 +576,9 @@ class Configuration:
             and low_order_detector is not None
             and low_order_detector.photons_per_frame is not None
         ):
-            raise ValueError("Specify either [sources_LO] Magnitude or [sensor_LO] NumberPhotons")
+            raise ValueError(
+                "Specify either [sources_LO] Magnitude or [sensor_LO] NumberPhotons"
+            )
         return cls(
             telescope=telescope_config,
             atmosphere=AtmosphereConfig.from_ini(ini_parser),

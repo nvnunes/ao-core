@@ -26,28 +26,37 @@ resolve their own providers. See the [model configuration guide](model-configura
 
 `ao_core.models` provides reusable calculations for atmosphere, pupil
 projection, sensing, reconstruction, control, residual covariance, optics,
-and metric response. The sampling uncertainty model composes these components to
-estimate the uncertainty of PSF metrics averaged over finite exposures.
-Applications own instrument prescriptions, native data interpretation and
-simulation orchestration. The sampling uncertainty model uses physical
-response and covariance propagation to predict measurement variability.
+and metric response. Applications own instrument prescriptions, native
+data interpretation, source selection, fitted products and interpolation.
 Measured values from supplied PSFs come from `ao_core.stats`.
 
-`ao_core.models.ho` provides the analytical high-order PSF model.
-`HoPsfModel` offers Full finite-aperture correction and Reduced modal
-correction. Full composes physical WFS and mirror responses, including the
-common–science command cross-covariance when both stages are active.
-The analytical residual-coma calculation reuses Full's finite-aperture
-common-mirror preparation. Sampling Uncertainty reuses Reduced's modal
-HO correction and combines it with LO at the covariance level.
-`ao_core.models.lo` provides analytical covariance and NGS sensing models
-and the closed-loop solve for Single Gaussian, Sampled Centroid Error and
-Fourier Centroid Error displacement distributions. Applications supply the physical inputs and evaluate the
-covariance blocks at the feedback strengths returned by the solve.
-`ao_core.models.FullPsfModel` applies the resulting distribution to a supplied
-HO PSF on its detector grid. Applications own source selection, caches,
-fitted products and their interpolation.
-[Scientific models](scientific-models.md#closed-loop-low-order-blur)
+`ao_core.models.ho.HoPsfModel` produces the analytical HO PSF. Full
+composes finite-aperture WFS and mirror responses, including common–science
+command covariance with two stages. Reduced uses a modal correction.
+The analytical residual-coma calculation uses the same common-mirror
+calculation as Full.
+
+`ao_core.models.lo.LoBlurModel` produces an angular displacement
+distribution from a resolved analytical configuration. The blur
+implementations also take covariance and sensing inputs supplied by
+applications, for example from fitted products.
+
+`ao_core.models.FullPsfModel` combines HO and LO by convolution. Each
+request owns its preparation and releases the component models after
+extracting their results. CLTC prepares the atmosphere, pupil and common
+mirror correction separately from the guide-star sensing and feedback
+solve. Sampling uncertainty uses the convolved PSF, solved LO inputs and
+noiseless residual covariance to estimate each PSF metric's finite-exposure
+variance from the joint HO and LO temporal response. Reduced reuses the
+modal HO correction from its mean calculation.
+Full uses its finite-aperture HO calculation to render the mean and prepares
+a separate modal correction for the temporal covariance. [Scientific models](scientific-models.md#full-psf-prediction)
+
+The Full PSF calculation also accepts typed lookups for science HO images,
+NGS HO images and fitted CLTC inputs. AO Core selects and calls the lookups
+and owns the control solve, residual covariance and convolution. The
+application owns the artifacts, interpolation and observing configuration
+bound to each lookup.
 
 The package root exposes `__version__`. The
 [API guide](api.md) and [Python reference](reference/api.md) describe

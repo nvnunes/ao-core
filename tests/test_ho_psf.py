@@ -178,6 +178,20 @@ def test_reduced_prediction_with_and_without_directional_correction(corrected_co
         assert np.all((fraction > 0) & (fraction < 1))
     assert not np.allclose(common.psfs, directional.psfs)
 
+    def supply_science(*, wavelength, science_positions):
+        assert u.isclose(wavelength, directional.metadata.wavelength)
+        np.testing.assert_array_equal(science_positions, directional.positions)
+        return directional
+
+    prediction, prepared, fields = predictor._predict(
+        HoPsfRequest(config=config),
+        provider=supply_science,
+        requested_outputs=(_model._HoOutput.REDUCED_FIELDS,),
+    )
+    assert prediction is directional
+    assert prepared is not None
+    assert len(fields) == len(directional.positions)
+
 
 @pytest.mark.parametrize(
     "route", ["probe", "float64_preflight", "optical_retry", "float64_failure"]

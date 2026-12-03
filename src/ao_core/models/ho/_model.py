@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from enum import Enum, auto
 from functools import partial
 from numbers import Real
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, Protocol
 
 import numpy as np
 from astropy import units as u
@@ -24,6 +26,7 @@ from ._atmosphere import AtmosphericPhaseModel, science_azimuths
 from ._chromatic import ChromaticPhaseModel
 from ._common import (
     _field_batches,
+    _PreparedCorrection,
     default_common_components,
     prepare_correction,
     prepare_dm,
@@ -187,6 +190,99 @@ class HoPsfPrediction(_PhysicalRecord):
     full_flux: float
 
 
+class NgsHoLookup(Protocol):
+    """Supply guide HO images with `lookup(wavelength=..., ngs_positions=...)`.
+
+    Return a `HoPsfPrediction` in guide-star order at the sensing wavelength.
+    """
+
+    def __call__(
+        self, *, wavelength: u.Quantity, ngs_positions: u.Quantity
+    ) -> HoPsfPrediction:
+        """Evaluate guide images at the sensing wavelength."""
+        ...
+
+
+class ScienceHoLookup(Protocol):
+    """Supply science images with `lookup(wavelength=..., science_positions=...)`.
+
+    Return a `HoPsfPrediction` with tilt removed and in field order.
+    """
+
+    def __call__(
+        self, *, wavelength: u.Quantity, science_positions: u.Quantity
+    ) -> HoPsfPrediction:
+        """Evaluate the supplied angular positions at one science wavelength."""
+        ...
+
+
+def _lookup_science_ho(config, lookup):
+    sources = config.science_sources
+    if (
+        sources is None
+        or sources.directions is None
+        or sources.wavelengths is None
+        or len(sources.wavelengths) != 1
+    ):
+        raise ValueError(
+            "Science HO lookup requires one wavelength and field directions"
+        )
+    wavelength = sources.wavelengths[0]
+    result = lookup(wavelength=wavelength, science_positions=sources.directions)
+    _validate_ho_lookup(result, sources.directions, wavelength, "Science")
+    return result
+
+
+def _lookup_ngs_ho(config, lookup):
+    guide = config.low_order_sources
+    if (
+        guide is None
+        or guide.wavelengths is None
+        or len(guide.wavelengths) != 1
+        or not config.ngs
+    ):
+        raise ValueError(
+            "NGS HO lookup requires one sensing wavelength and resolved guide stars"
+        )
+    positions = u.Quantity([star.position for star in config.ngs])
+    wavelength = guide.wavelengths[0]
+    result = lookup(wavelength=wavelength, ngs_positions=positions)
+    _validate_ho_lookup(result, positions, wavelength, "NGS")
+    stars = tuple(
+        replace(
+            star,
+            ho_psf=image / result.full_flux,
+            ho_pixel_scale=result.metadata.pixel_scale / u.pix,
+        )
+        for star, image in zip(config.ngs, result.psfs, strict=True)
+    )
+    return replace(config, ngs=stars)
+
+
+def _validate_ho_lookup(result, positions, wavelength, label):
+    if not isinstance(result, HoPsfPrediction):
+        raise TypeError(f"{label} HO lookup must return a HoPsfPrediction")
+    if (
+        result.psfs.ndim != 3
+        or len(result.psfs) != len(positions)
+        or not np.array_equal(
+            result.positions.to_value(u.arcsec), positions.to_value(u.arcsec)
+        )
+    ):
+        raise ValueError(
+            f"{label} HO lookup must return PSFs in the requested field order"
+        )
+    if not np.isfinite(result.full_flux) or result.full_flux <= 0:
+        raise ValueError(
+            f"{label} HO lookup must return positive finite full-plane flux"
+        )
+    supplied = result.metadata.wavelength
+    if supplied.shape not in ((), (len(positions),)) or not np.all(
+        u.isclose(supplied, wavelength, rtol=1e-7)
+    ):
+        raise ValueError(f"{label} HO lookup wavelength differs from the request")
+
+
 def decode_ho_psf(ini_source: IniSource, config: Configuration) -> HoPsfConfiguration:
     """Extend the shared INI configuration with the HO model settings.
 
@@ -278,8 +374,39 @@ class _PhaseResidual:
     dtype: np.dtype
 
 
+@dataclass(frozen=True)
+class _PreparedFullCorrection:
+    """Field-independent correction and render state for Full `HoPsfModel`."""
+
+    optics: _PreparedOptics
+    correction: _PreparedCorrection
+    joint: TwoStageCovariance | None
+    source: tuple[np.ndarray, np.ndarray, np.ndarray]
+    auxiliary_modes: np.ndarray
+    tilt_modes: np.ndarray
+    basis: np.ndarray
+    working_basis: np.ndarray
+    common_covariance: np.ndarray | None
+    phase_command_cross: Callable
+    science_matrices: Callable | None
+    chromatic_model: ChromaticPhaseModel
+    cutoff: float
+    batch_size: int
+    metal_queries: MpsScienceCommandQueries | None
+    probe_pairs: np.ndarray | None
+    probe_rows: Tensor | None
+    probe_cross_pairs: np.ndarray | None
+
+
+class _HoOutput(Enum):
+    REDUCED_FIELDS = auto()
+
+
 class HoPsfModel:
-    """Predict high-order PSFs from a resolved optical configuration."""
+    """Predict high-order PSFs from a resolved optical configuration.
+
+    Reuse a model sequentially to retain its most recent default Full correction.
+    """
 
     @dataclass(frozen=True, kw_only=True)
     class Stage:
@@ -366,6 +493,8 @@ class HoPsfModel:
         self._backend = backend
         self._precision = precision
         self._components = components
+        self._full_correction = None
+        self._reduced_correction = None
 
     @property
     def model(self) -> Literal["full", "reduced"]:
@@ -466,8 +595,28 @@ class HoPsfModel:
         equal sample weights. Full weights the fit by pupil intensity.
         Both models share the diffraction-only calculation.
         """
+        prediction, _, _ = self._predict(request)
+        return prediction
+
+    def _predict(
+        self,
+        request: HoPsfRequest,
+        *,
+        provider: ScienceHoLookup | None = None,
+        requested_outputs: tuple[_HoOutput, ...] = (),
+    ):
         if not isinstance(request, HoPsfRequest):
             raise TypeError("request must be a HoPsfRequest")
+        if provider is None:
+            return self._predict_analytical(request, requested_outputs=requested_outputs)
+
+        prediction = _lookup_science_ho(request.config, provider)
+        if _HoOutput.REDUCED_FIELDS in requested_outputs:
+            prepared, fields = self._prepare_reduced_fields(request.config, prediction)
+            return prediction, prepared, fields
+        return prediction, None, ()
+
+    def _predict_analytical(self, request, *, requested_outputs):
         config = request.config
         if config.pupil is None:
             raise ValueError("HO PSF prediction requires a resolved pupil")
@@ -502,25 +651,38 @@ class HoPsfModel:
         wavelength = sources.wavelengths[0]
         pixel_scale = detector.pixel_scale * u.pix
         period = wavelength.to_value(u.m) / pixel_scale.to_value(u.rad)
+        wave = wavelength.to_value(u.m)
+        retain_fields = _HoOutput.REDUCED_FIELDS in requested_outputs
+        prepared, fields = None, ()
         if config.atmosphere is not None and self.model == "reduced":
-            from ._reduced import predict_reduced
+            from ._reduced import prepare_reduced
 
-            images, full_flux = predict_reduced(
+            key = self._full_correction_key(config, period, wave, image_side) + (
+                config.sampling_uncertainty_model,
+            )
+            cached = self._reduced_correction
+            if cached is not None and cached[0] == key:
+                prepared = cached[1]
+            else:
+                self._reduced_correction = None
+                del cached
+                prepared = prepare_reduced(config, period, wave, int(image_side))
+                self._reduced_correction = key, prepared
+            images, full_flux, fields = prepared.predict(
                 config,
-                period,
-                wavelength.to_value(u.m),
                 int(image_side),
                 backend=self.backend,
                 precision=self.precision,
+                retain_fields=retain_fields,
             )
         else:
             images, full_flux = self._predict_full(
-                config, period, wavelength.to_value(u.m), int(image_side)
+                config, period, wave, int(image_side)
             )
         psfs = np.frombuffer(images.tobytes(), dtype=images.dtype).reshape(images.shape)
         if psfs.ndim == 2:
             psfs = np.broadcast_to(psfs, (len(sources.directions), *psfs.shape))
-        return HoPsfPrediction(
+        prediction = HoPsfPrediction(
             positions=sources.directions,
             psfs=psfs,
             metadata=PsfMetadata(
@@ -531,6 +693,18 @@ class HoPsfModel:
             ),
             full_flux=full_flux,
         )
+        return prediction, prepared if retain_fields else None, fields
+
+    def _prepare_reduced_fields(self, config, images):
+        from ._reduced import prepare_reduced
+
+        wave = config.science_sources.wavelengths[0].to_value(u.m)
+        prepared = prepare_reduced(config, None, wave, None)
+        fields = tuple(
+            prepared.field(xy, backend=self.backend, dtype=np.dtype(self.precision))
+            for xy in images.positions.to_value(u.arcsec)
+        )
+        return prepared, fields
 
     def _predict_full(self, config, period, wavelength, image_side):
         opd = config.pupil.static_opd.to_value(u.m)
@@ -548,20 +722,48 @@ class HoPsfModel:
             phase = np.zeros_like(opd)
             phase[illuminated] = 2 * np.pi * illuminated_opd / wavelength
         if config.atmosphere is not None:
-            images, full_flux = self._predict_corrected(
+            return self._predict_corrected(
                 config,
                 period,
                 wavelength,
                 image_side,
                 phase,
             )
-        else:
-            prepared = _PreparedOptics(config, period, image_side, phase)
-            images, full_flux = self._form_psf(prepared, phase_residual=None)
+        prepared = _PreparedOptics(config, period, image_side, phase)
+        images, full_flux = self._form_psf(prepared, phase_residual=None)
         return images, full_flux
 
-    def _predict_corrected(self, config, period, wavelength, image_side, phase):
-        """Fit the correction once, then evaluate the science field in bounded batches."""
+    @staticmethod
+    def _full_correction_key(config, period, wavelength, image_side):
+        # These immutable physical inputs retain their identity when field positions
+        # change. The cached state keeps the resolved inputs alive.
+        return (
+            id(config.telescope),
+            id(config.atmosphere),
+            id(config.high_order_sources),
+            id(config.high_order_lenslets),
+            id(config.pupil),
+            id(config.fitting),
+            id(config.high_order_loop),
+            id(config.residual_high_order_loop),
+            tuple(map(id, config.mirrors)),
+            tuple(map(id, config.mirror_geometries)),
+            config.inversion_floor,
+            config.estimator_regularization,
+            config.tilt_removal,
+            config.detector_origin,
+            config.static_opd_sampling,
+            config.air_temperature.value,
+            config.air_pressure.value,
+            config.relative_humidity.value,
+            config.ciddor_compressibility,
+            period,
+            wavelength,
+            image_side,
+        )
+
+    def _prepare_full(self, config, period, wavelength, image_side, phase):
+        """Prepare the field-independent Full correction for one optical grid."""
         dtype = np.dtype(self.precision)
         backend = self.backend
         components = self._correction_components(config)
@@ -618,7 +820,7 @@ class HoPsfModel:
         elif phase is not None:
             field = resampled_field(pupil, config.pupil.amplitude, phase)
         gain = correction.gain
-        joint = None
+        joint = covariance = None
         if gain:
             joint = TwoStageCovariance.prepare(
                 grid,
@@ -691,7 +893,7 @@ class HoPsfModel:
                 **query_options,
             )
 
-        metal = None
+        metal = probe_rows = probe_cross_pairs = None
         if backend == "mps":
             metal = MpsPupilOptics(
                 pupil, working_basis, field if optics is None else optics.field
@@ -703,11 +905,6 @@ class HoPsfModel:
         prepared = _PreparedOptics(
             config, period, image_side, phase, pupil, field, optics, high_lags, metal
         )
-        sky_directions = config.science_sources.directions.to(u.rad)
-        azimuths = science_azimuths(config.science_sources)
-        directions = tangent_directions(sky_directions.value)
-        chromatic_model = ChromaticPhaseModel(config, wavelength)
-        images = np.empty((len(directions), image_side, image_side))
         # Bound the intermediate phase/command arrays for larger fields.
         batch_size = max(1, (256 * 1024**2) // (8 * len(basis) * len(weights)))
         if metal_queries is not None:
@@ -723,22 +920,69 @@ class HoPsfModel:
                 shape=science_shape,
                 backend=backend,
             )
-        fit_ahead = science_matrices if metal is not None else None
-        with _field_batches(sky_directions, batch_size, fit_ahead) as batches:
+        return _PreparedFullCorrection(
+            optics=prepared,
+            correction=correction,
+            joint=joint,
+            source=source,
+            auxiliary_modes=auxiliary_modes,
+            tilt_modes=tilt_modes,
+            basis=basis,
+            working_basis=working_basis,
+            common_covariance=covariance,
+            phase_command_cross=phase_command_cross,
+            science_matrices=science_matrices,
+            chromatic_model=ChromaticPhaseModel(config, wavelength),
+            cutoff=cutoff,
+            batch_size=batch_size,
+            metal_queries=metal_queries,
+            probe_pairs=probe_pairs,
+            probe_rows=probe_rows,
+            probe_cross_pairs=probe_cross_pairs,
+        )
+
+    def _predict_corrected(self, config, period, wavelength, image_side, phase):
+        """Evaluate the field with the latest compatible Full preparation."""
+        if self._components is not None:
+            state = self._prepare_full(config, period, wavelength, image_side, phase)
+        else:
+            key = self._full_correction_key(config, period, wavelength, image_side)
+            cached = self._full_correction
+            if cached is not None and cached[0] == key:
+                state = cached[1]
+            else:
+                self._full_correction = None
+                del cached
+                state = self._prepare_full(
+                    config, period, wavelength, image_side, phase
+                )
+                self._full_correction = key, state
+        prepared, correction, joint = state.optics, state.correction, state.joint
+        pupil, optics, metal = prepared.pupil, prepared.original_map, prepared.metal
+        grid, layers, gain = correction.grid, correction.layers, correction.gain
+        dtype = np.dtype(self.precision)
+        sky_directions = config.science_sources.directions.to(u.rad)
+        azimuths = science_azimuths(config.science_sources)
+        directions = tangent_directions(sky_directions.value)
+        images = np.empty((len(directions), image_side, image_side))
+        fit_ahead = state.science_matrices if metal is not None else None
+        with _field_batches(sky_directions, state.batch_size, fit_ahead) as batches:
             for batch, take_science_weights in batches:
                 batch_directions = directions[batch]
                 if take_science_weights is not None:
-                    streams = metal_queries.two_stage_streams(batch_directions, joint)
+                    streams = state.metal_queries.two_stage_streams(
+                        batch_directions, joint
+                    )
                     science_weights = take_science_weights()
-                    cross = metal_queries.contract_two_stage_cross(
+                    cross = state.metal_queries.contract_two_stage_cross(
                         streams, science_weights
                     )
                     del streams
                 else:
                     science_weights = None
                     if gain:
-                        science_weights = science_matrices(sky_directions[batch])
-                    cross = phase_command_cross(
+                        science_weights = state.science_matrices(sky_directions[batch])
+                    cross = state.phase_command_cross(
                         batch_directions, science_weights, dtype
                     )
                 if gain:
@@ -747,7 +991,7 @@ class HoPsfModel:
                         for command_weights in science_weights
                     ]
                 else:
-                    covariances = [covariance] * len(batch_directions)
+                    covariances = [state.common_covariance] * len(batch_directions)
                 for index, (
                     image,
                     azimuth,
@@ -756,31 +1000,31 @@ class HoPsfModel:
                 ) in enumerate(
                     zip(images[batch], azimuths[batch], cross, covariances, strict=True)
                 ):
-                    chromatic = chromatic_model.power(
-                        grid, layers, fft_side, cutoff, azimuth
+                    chromatic = state.chromatic_model.power(
+                        grid, layers, pupil.side, state.cutoff, azimuth
                     )
                     phase_residual = self._calculate_phase_residual(
                         pupil,
-                        source,
+                        state.source,
                         chromatic,
-                        auxiliary_modes,
-                        working_basis,
+                        state.auxiliary_modes,
+                        state.working_basis,
                         command_covariance,
                         phase_command,
                         dtype,
                     )
                     use_float64 = False
-                    if probe_pairs is not None:
+                    if state.probe_pairs is not None:
                         probe_cross = phase_command
                         probe_options = {}
                         if metal is not None:
-                            probe_cross = phase_command[probe_rows].cpu().numpy()
-                            probe_options["cross_pairs"] = probe_cross_pairs
+                            probe_cross = phase_command[state.probe_rows].cpu().numpy()
+                            probe_options["cross_pairs"] = state.probe_cross_pairs
                         use_float64 = phase_pairs_need_float64(
                             pupil,
-                            probe_pairs,
+                            state.probe_pairs,
                             phase_residual.source,
-                            basis,
+                            state.basis,
                             command_covariance,
                             probe_cross,
                             **probe_options,
@@ -789,7 +1033,7 @@ class HoPsfModel:
                         try:
                             image[:], _ = self._form_psf(prepared, phase_residual)
                         except InvalidCovarianceOptics:
-                            if probe_pairs is None:
+                            if state.probe_pairs is None:
                                 raise
                         else:
                             continue
@@ -800,19 +1044,20 @@ class HoPsfModel:
                     point_weights = (
                         None if science_weights is None else science_weights[point]
                     )
-                    precise_cross = phase_command_cross(
+                    precise_cross = state.phase_command_cross(
                         batch_directions[point], point_weights, np.float64
                     )[0]
                     phase_residual = replace(
                         phase_residual,
-                        basis=basis,
+                        basis=state.basis,
                         phase_command=precise_cross,
                         dtype=np.dtype(np.float64),
                     )
                     image[:], _ = self._form_psf(
                         prepared, phase_residual, use_metal=False
                     )
-        return images, pupil.full_flux if optics is None else optics.full_flux
+        flux = pupil.full_flux if optics is None else optics.full_flux
+        return images, flux
 
     @staticmethod
     def _calculate_phase_residual(

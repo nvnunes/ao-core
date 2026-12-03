@@ -21,25 +21,87 @@ def _correction_lags(science, terms, indices, native_count):
     )
     samples = np.concatenate(groups)
     boundaries = np.r_[0, np.cumsum([len(group) for group in groups])]
+    angular = science.angular
+    wave_count = angular // 2 if science.pair_waves else angular
+    ring, azimuth = np.divmod(samples % (science.radial * angular), angular)
+    columns = ring * wave_count + azimuth % wave_count
+    opposite = azimuth >= wave_count
+    return _sum_correction_lags(
+        phase[samples],
+        np.vstack((context.lo[:, samples], high[:, samples])),
+        context.weights[samples],
+        boundaries,
+        np.r_[0, context.bin_values[bins]],
+        indices,
+        native_count,
+        science.waves,
+        columns,
+        opposite,
+    )
+
+
+def half_plane_correction_lags(
+    phase,
+    correction,
+    weights,
+    signed_bins,
+    indices,
+    native_count,
+    waves,
+):
+    """Contract matched modal corrections from one member of each Fourier pair."""
+    if np.max(abs(signed_bins)) >= native_count / 2:
+        raise ValueError("Atmospheric modes exceed the native Nyquist frequency")
+    samples = abs(signed_bins).argsort(kind="stable")
+    bins = abs(signed_bins[samples])
+    frequencies, starts = np.unique(bins, return_index=True)
+    reverse = signed_bins[samples] < 0
+    phase = phase[samples]
+    correction = correction[:, samples]
+    np.conjugate(phase, out=phase, where=reverse)
+    np.conjugate(correction, out=correction, where=reverse[None])
+    return _sum_correction_lags(
+        phase,
+        correction,
+        weights[samples] / np.where(bins == 0, 1, 2),
+        np.r_[starts, len(samples)],
+        frequencies,
+        indices,
+        native_count,
+        waves,
+        samples % waves.shape[1],
+        reverse,
+    )
+
+
+def _sum_correction_lags(
+    phase,
+    correction,
+    weights,
+    boundaries,
+    frequencies,
+    indices,
+    native_count,
+    waves,
+    columns,
+    opposite,
+):
     blocks = [slice(start, stop) for start, stop in pairwise(boundaries)]
-    frequencies = np.r_[0, context.bin_values[bins]]
     factors = 2 * np.exp(2j * np.pi / native_count * np.outer(indices, frequencies))
-    factors[:, 0] = 1
+    factors[:, frequencies == 0] = 1
     if native_count % 2 == 0 and frequencies[-1] == native_count // 2:
         factors[:, -1] *= 0.5
     reverse = factors.conj()
 
-    correction = np.vstack((context.lo[:, samples], high[:, samples]))
     conjugate = correction.conj()
-    weighted = conjugate * (context.weights[samples] * phase[samples])
+    weighted = conjugate * (weights * phase)
     modal_spectrum = np.array(
         [
-            (correction[:, block] * context.weights[samples[block]])
-            @ conjugate[:, block].T
+            (correction[:, block] * weights[block]) @ conjugate[:, block].T
             for block in blocks
         ]
     )
-    modes = context.nmodes
+    modes = len(correction)
     modal = (
         (factors @ modal_spectrum.reshape(len(blocks), -1))
         .real.copy()
@@ -47,22 +109,17 @@ def _correction_lags(science, terms, indices, native_count):
     )
     del correction, conjugate, modal_spectrum
 
-    angular = science.angular
-    wave_count = angular // 2 if science.pair_waves else angular
-    ring, azimuth = np.divmod(samples % (science.radial * angular), angular)
-    columns = ring * wave_count + azimuth % wave_count
-    opposite = azimuth >= wave_count
-    points = len(science.waves)
+    points = len(waves)
     cross = np.empty((len(indices), points, modes))
     opposite_cross = np.empty_like(cross)
     for start in range(0, points, 64):
         tile = slice(start, min(start + 64, points))
-        waves = science.waves[tile, columns]
-        np.conjugate(waves, out=waves, where=opposite)
+        tile_waves = waves[tile, columns]
+        np.conjugate(tile_waves, out=tile_waves, where=opposite)
         spectrum = np.array(
-            [waves[:, block] @ weighted[:, block].T for block in blocks]
+            [tile_waves[:, block] @ weighted[:, block].T for block in blocks]
         )
-        shape = (len(indices), len(waves), modes)
+        shape = (len(indices), len(tile_waves), modes)
         spectrum = spectrum.reshape(len(blocks), -1)
         cross[:, tile] = (factors @ spectrum).real.reshape(shape)
         opposite_cross[:, tile] = (reverse @ spectrum).real.reshape(shape)

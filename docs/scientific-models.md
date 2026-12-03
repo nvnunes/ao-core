@@ -310,9 +310,11 @@ psfs = prediction.psfs / prediction.full_flux
 
 ## Sampling Uncertainty
 
-`SamplingUncertaintyModel` predicts finite-exposure sampling uncertainty. Supply a
-shared `Configuration` and specify the science wavelength, Cartesian field
-positions, and exposure durations on `UncertaintyRequest`. The model derives
+Use [Full PSF Prediction](#full-psf-prediction) for direct PSF prediction
+with sampling uncertainty. Use `LegacySamplingUncertaintyModel` to reproduce
+calculations with the standalone uncertainty models and their mean PSFs.
+Supply a shared `Configuration`, science wavelength, Cartesian field
+positions and exposure durations on `UncertaintyRequest`. The model derives
 the PSF pixel scale from the wavelength and pupil Fourier grid.
 
 ```python
@@ -320,7 +322,10 @@ from astropy import units as u
 
 from ao_core.io.ini import read_ini
 from ao_core.models.config import Configuration, NaturalGuideStar
-from ao_core.models.uncertainty import SamplingUncertaintyModel, UncertaintyRequest
+from ao_core.models.uncertainty import (
+    LegacySamplingUncertaintyModel,
+    UncertaintyRequest,
+)
 
 ini_path, ini_parser = read_ini("system.ini")
 base_config = Configuration.from_ini(ini_parser, ini_path=ini_path)
@@ -333,7 +338,7 @@ request = UncertaintyRequest(
     exposures=[0.5, 1.0] * u.s,
     model_type="fast",
 )
-result = SamplingUncertaintyModel(device="cpu").predict(request)
+result = LegacySamplingUncertaintyModel(device="cpu").predict(request)
 ```
 
 `with_updates()` returns a new configuration. Supply the NGS collection
@@ -430,8 +435,26 @@ To average a supplied lag covariance over independent realizations, use
 
 ## Closed-Loop Low-Order Blur
 
-The blur models in `ao_core.models.lo` share the tip–tilt reconstructor,
-feedback and residual covariance calculation.
+The Closed-Loop Tilt Covariance (CLTC) model predicts angular displacement.
+Call `LoBlurModel.predict()` with a `LoBlurRequest` carrying the resolved
+physical configuration, guide stars and science directions. Guide stars carry
+incident photon rates. Supply a geometrically centred HO image as a
+fraction of incident flux in `NaturalGuideStar.ho_psf` and its angular
+pixel scale in `ho_pixel_scale`. Leave all guide PSFs unset to calculate
+them with HOPC. Reduced uses a single Gaussian. Full uses sampled centroid
+errors propagated through the LO controller. Use the resolved configuration
+shown under [Full PSF Prediction](#full-psf-prediction).
+
+```python
+from ao_core.models.lo import LoBlurModel, LoBlurRequest
+
+lo_blur = LoBlurModel(model="reduced").predict(LoBlurRequest(config=config))
+```
+
+The individual blur models in `ao_core.models.lo` share the tip–tilt
+reconstructor, feedback and residual covariance calculation. Use them
+when an application supplies the covariance blocks and guides' sensor
+responses.
 
 - `GaussianBlurModel` uses the total covariance.
 - `SampledCentroidErrorBlurModel` takes a sampler for the per-star centroid errors and a
@@ -481,7 +504,110 @@ It gives tilt anisoplanatism, temporal tilt, the HO effect on tilt and WFS
 noise as radial variance contributions in mas² at each science position.
 The temporal and HO terms can be negative.
 
-## Full PSF Composition
+## Full PSF Prediction
+
+`FullPsfModel` combines the HO PSF and LO blur on the science detector grid.
+Select `model="full"` (the default) or `model="reduced"` for both parts.
+On CPU, PSF and uncertainty prediction default to float64 and also
+support float32.
+Full PSF prediction requires pupil-fit tilt removal. Sampling uncertainty
+supports calculated and fitted LO inputs. Use a geometrically centred detector
+grid and whole-frame exposures up to 20 s at the shared HO and LO cadence.
+The modal correction used for Reduced prediction and both uncertainty
+paths requires four finite laser beacons. An active modal science DM loop
+requires unit gain and a one-frame delay. Full mean prediction uses its
+finite-aperture controller.
+
+Reduced combines a modal HO PSF with a single-Gaussian LO blur by default
+for calculated CLTC. Its
+uncertainty calculation reuses the modal correction and evaluates metric
+covariance in modes. Full combines a finite-aperture HO PSF with sampled
+centroid-error blur by default for calculated CLTC. It prepares a modal HO correction for uncertainty and
+restores the joint phase covariance on a 32 × 32 grid over the supplied
+cropped physical pupil before FFT padding. Full evaluates metric
+covariance on that grid.
+
+Load a resolved `HoPsfConfiguration` with the HO decoder. Set the guide
+stars in that configuration. The example assumes a 500 Hz HO and LO
+cadence and science directions and wavelength in `[sources_science]`.
+
+```python
+from dataclasses import replace
+
+from astropy import units as u
+
+from ao_core.models import FullPsfModel, FullPsfRequest
+from ao_core.models.config import NaturalGuideStar, load_ao_configuration
+from ao_core.models.ho import decode_ho_psf
+
+config = load_ao_configuration("system.ini", decode=decode_ho_psf)
+config = replace(
+    config,
+    ngs=(
+        NaturalGuideStar(
+            position=[15, -5] * u.arcsec,
+            flux=150_000 * u.photon / u.s,
+        ),
+    ),
+    tilt_removal="pupil_fit",
+    detector_origin="geometric",
+)
+model = FullPsfModel(model="reduced")
+request = FullPsfRequest(config=config, exposures=[0.002, 3.0] * u.s)
+result = model.predict(request, include_uncertainty=True)
+fwhm_sd = result.uncertainty.metrics["fwhm_mas"].variance**0.5
+```
+
+`predict(request)` returns the convolved PSFs and sets `uncertainty`
+to `None`. This path ends after convolution. Both request modes return the
+same PSFs in the selected precision, with the HO flux scale and corresponding
+`full_flux`. With uncertainty enabled, the predictor divides each convolved
+image by that flux for the Strehl (`sr`), FWHM (`fwhm_mas`) and
+source-centred EE100 (`ee100`) responses. It evaluates atmospheric HO and LO responses on
+shared modes to retain their cross-covariance across frame lags.
+
+Each metric's variance describes one realization of the requested
+exposure. Metric means follow science position order. Variances and
+coefficients have `(exposure, point)` axes. For duration `T`, the
+coefficient is `sqrt(T * variance) / mean` in square-root seconds.
+
+Each `FullPsfModel.predict()` call prepares one configured science
+wavelength and one guide-star asterism. All science positions share
+that call's HO preparation and LO solve.
+For sampling uncertainty, compatible exposures share the metric covariance
+lags and apply their own exposure weights. The model releases the HO images
+and LO displacement distribution after convolution unless requested through
+`requested_outputs=`.
+
+### Supplying prediction inputs
+
+Pass a `FullPsfInputs` record to `predict(inputs=...)`. The optional
+`science_ho` lookup supplies field images in request order with their
+native metadata and full-plane flux. AO Core selects this source
+independently of CLTC. If omitted, HOPC generates the science images.
+
+For CLTC, the complete `lo` provider selects fitted inputs and skips
+the `ngs_ho` callback. Its lookups supply sensing and covariance
+values, normalized Fourier tables for Fourier blur, and NGS metrics and
+a noise prior lookup for multi-NGS reconstruction. AO Core evaluates
+the prior with the measured EE and FWHM and incident photons per frame.
+Use the configured low-order positions and magnitudes for the fitted
+lookup. Fitted CLTC supports Gaussian and Fourier blur. When sampling
+uncertainty is requested, AO Core reuses fitted sensing values and the solved
+control. It computes the temporal response from the resolved pupil and
+atmosphere, and matches the zero-lag noiseless tilt covariance to the fitted
+prediction. Use the same physical AO configuration for the temporal response
+and the fitted inputs, including the LO frame rate. Science PSFs must match
+the configured telescope diameter. Fitted coma responses
+follow the leading radial orders 3, 5 and 7.
+
+For calculated CLTC, supply `ngs_ho` to look up guide images at the
+sensing wavelength. The supplied images replace any image in the
+guide-star record. With no lookup, AO Core uses resolved guide images
+when present and calls HOPC otherwise. Use `LoSensingSettings` to select
+the sensing displacement grid, design noise prior and blur.
+
+### Applying a supplied LO blur
 
 Use `FullPsfModel.apply_blur()` to apply an angular displacement distribution
 to supplied high-order images. Pass the images in science, row, column order

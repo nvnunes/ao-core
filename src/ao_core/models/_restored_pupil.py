@@ -165,6 +165,17 @@ class FullScienceMean:
             for structure in structures
         ], lags
 
+    def field_reconstructors(self, positions, *, tile_nodes=RESTORATION_TILE_NODES):
+        """Fit the field correction using the same bounded rings as restoration."""
+        rings_per_tile = max(1, tile_nodes // self.angular)
+        rings = [
+            slice(start, min(start + rings_per_tile, self.radial))
+            for start in range(0, self.radial, rings_per_tile)
+        ]
+        return self.context.field_reconstructors(
+            np.asarray(positions, dtype=float) * ARCSEC, rings, self.angular
+        )
+
     def tiled_phase_structures(
         self,
         positions,
@@ -172,6 +183,7 @@ class FullScienceMean:
         lag_weights=None,
         spectrum=None,
         tile_nodes=RESTORATION_TILE_NODES,
+        reconstructors=None,
     ):
         """Restore phase structure at the reference wavelength in bounded Fourier tiles.
 
@@ -211,7 +223,11 @@ class FullScienceMean:
             offset = layer * layer_size
             return slice(offset + nodes.start, offset + nodes.stop)
 
-        reconstructor = context.field_reconstructors(directions, rings, self.angular)
+        reconstructor = reconstructors
+        if reconstructor is None:
+            reconstructor = context.field_reconstructors(
+                directions, rings, self.angular
+            )
 
         covariance = np.zeros((batch, modes, modes))
         if instantaneous:

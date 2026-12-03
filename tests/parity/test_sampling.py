@@ -333,8 +333,8 @@ def test_public_sampling_predictor_preserves_order_and_agrees_with_linear_refere
 
     from ao_core.models import uncertainty
     from ao_core.models.uncertainty import (
+        LegacySamplingUncertaintyModel,
         SamplingSettings,
-        SamplingUncertaintyModel,
         UncertaintyDiagnostics,
         UncertaintyMetricPrediction,
         UncertaintyPrediction,
@@ -359,7 +359,7 @@ def test_public_sampling_predictor_preserves_order_and_agrees_with_linear_refere
         positions=k.positions[order],
         exposures=k.exposures[order],
     )
-    predictor = SamplingUncertaintyModel()
+    predictor = LegacySamplingUncertaintyModel()
     results = tuple(predictor.predict_many((k, gb), diagnostics=True))
     metrics = ("sr", "ee100", "fwhm_mas")
     for band, (request, result, index) in enumerate(
@@ -407,13 +407,16 @@ def test_reference_mean_is_independent_of_temporal_grids(
 ):
     from dataclasses import replace
 
-    from ao_core.models.uncertainty import SamplingSettings, SamplingUncertaintyModel
+    from ao_core.models.uncertainty import (
+        LegacySamplingUncertaintyModel,
+        SamplingSettings,
+    )
 
     def temporal_grid(settings, exposure, **_):
         return (80 if exposure == 0.002 else 96, 192, 20.0)
 
     monkeypatch.setattr(SamplingSettings, "_science_grid", temporal_grid)
-    model = SamplingUncertaintyModel()
+    model = LegacySamplingUncertaintyModel()
     request = replace(
         public_sampling_request, positions=public_sampling_request.positions[1:]
     )
@@ -446,7 +449,7 @@ def test_stationary_wind_grid_uses_two_exposures_and_only_the_zero_bin(
 ):
     from dataclasses import replace
 
-    from ao_core.models.uncertainty import SamplingUncertaintyModel
+    from ao_core.models.uncertainty import LegacySamplingUncertaintyModel
 
     source = public_sampling_request
     atmosphere = source.config.atmosphere
@@ -457,7 +460,7 @@ def test_stationary_wind_grid_uses_two_exposures_and_only_the_zero_bin(
         ),
     )
     request = replace(source, config=config, positions=source.positions[:1])
-    result = SamplingUncertaintyModel().predict(request, diagnostics=True)
+    result = LegacySamplingUncertaintyModel().predict(request, diagnostics=True)
 
     assert result.diagnostics.grids == ((80, 192, 0.004), (80, 192, 0.008))
     for metric in result.metrics.values():
@@ -471,7 +474,7 @@ def test_long_fast_grid_is_compact_with_unrelated_short_balanced_request(
 ):
     from dataclasses import replace
 
-    from ao_core.models.uncertainty import SamplingUncertaintyModel
+    from ao_core.models.uncertainty import LegacySamplingUncertaintyModel
 
     class ReachedCompactGrid(Exception):
         pass
@@ -487,7 +490,7 @@ def test_long_fast_grid_is_compact_with_unrelated_short_balanced_request(
         pytest.fail("Long Fast request entered the dense grid")
 
     request = public_sampling_request
-    predictor = SamplingUncertaintyModel()
+    predictor = LegacySamplingUncertaintyModel()
     monkeypatch.setattr(predictor, "_fast_points", check_route)
     monkeypatch.setattr(predictor, "_prepare_grid", dense_route)
     with pytest.raises(ReachedCompactGrid):
@@ -507,7 +510,7 @@ def test_accelerated_fast_bounds_simultaneous_band_optics(
     from dataclasses import replace
     from types import SimpleNamespace
 
-    from ao_core.models.uncertainty import SamplingUncertaintyModel
+    from ao_core.models.uncertainty import LegacySamplingUncertaintyModel
 
     batch_shapes = []
 
@@ -524,7 +527,7 @@ def test_accelerated_fast_bounds_simultaneous_band_optics(
             for point in points
         )
 
-    predictor = SamplingUncertaintyModel(device="mps")
+    predictor = LegacySamplingUncertaintyModel(device="mps")
     monkeypatch.setattr(predictor, "_fast_points", evaluate)
     monkeypatch.setattr(
         predictor,
@@ -622,8 +625,8 @@ def test_sampling_configuration_ini_and_memory_predict_identically(
     from ao_core.io.ini import read_ini
     from ao_core.models.config import Configuration, Pupil
     from ao_core.models.uncertainty import (
+        LegacySamplingUncertaintyModel,
         SamplingSettings,
-        SamplingUncertaintyModel,
         _project_sampling_configuration,
         gaussian_ngs_noise_covariance,
     )
@@ -776,7 +779,7 @@ ScienceMinRadialNodes = 96
         requests[0].ngs_noise_covariance.value,
         requests[1].ngs_noise_covariance.value,
     )
-    first, second = SamplingUncertaintyModel().predict_many(requests, diagnostics=True)
+    first, second = LegacySamplingUncertaintyModel().predict_many(requests, diagnostics=True)
     assert (
         first.diagnostics.grids == second.diagnostics.grids == ((96, 192, 5.644),) * 2
     )
@@ -840,8 +843,8 @@ def test_supplied_mean_providers_use_their_own_reference(public_sampling_request
 
     from ao_core.models.uncertainty import (
         FastSettings,
+        LegacySamplingUncertaintyModel,
         MeanPsf,
-        SamplingUncertaintyModel,
     )
 
     request = replace(
@@ -867,7 +870,7 @@ def test_supplied_mean_providers_use_their_own_reference(public_sampling_request
 
     narrow = replace(request, model_settings=settings(2.0))
     broad = replace(request, model_settings=settings(3.0))
-    model = SamplingUncertaintyModel()
+    model = LegacySamplingUncertaintyModel()
     predictions = list(model.predict_many((narrow, broad, narrow)))
     assert provider_calls == [2.0, 3.0]
     assert all(

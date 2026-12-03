@@ -51,11 +51,16 @@ def diffraction_image(field, side, image_side, origin):
     )
 
 
+def optical_pupil_width(pupil_width, period, side):
+    """Return the pupil width in samples on the resolved Fourier grid."""
+    return 2 * round(pupil_width * side / (2 * period))
+
+
 class OpticalPupil:
     """Finite optical samples and their fit on the original pupil."""
 
     def __init__(self, amplitude, pupil_width, period, side, tilt_removal):
-        width = 2 * round(pupil_width * side / (2 * period))
+        width = optical_pupil_width(pupil_width, period, side)
         if width < 2 or width > side:
             raise ValueError("The science sampling cannot resolve the optical pupil")
         self.side = side

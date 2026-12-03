@@ -1,6 +1,7 @@
 """Assemble analytical inputs for `LoBlurModel`."""
 
 from dataclasses import dataclass, replace
+from functools import cached_property
 
 import numpy as np
 from astropy import units as u
@@ -161,6 +162,7 @@ class _AnalyticalLoGeometry:
         if loop.delay_frames % 1:
             raise ValueError("LO prediction requires an integral loop delay")
         self._inputs = self._physical_inputs(config)
+        self._pupil = config.pupil
         self.cache_key = self.key(config, settings)
         self.controller = FixedGainIntegrator(
             gain=float(loop.gain.value),
@@ -187,6 +189,13 @@ class _AnalyticalLoGeometry:
         )
 
 
+    @cached_property
+    def guide_pupil(self):
+        """Resolve the common-path pupil once for the shared guide optics."""
+        pupil = self._pupil
+        return pupil if pupil.science_ncpa is None else replace(pupil, science_ncpa=None)
+
+
 @dataclass(frozen=True)
 class _LoSamplingInputs:
     """Solved LO inputs needed to evaluate the temporal covariance."""
@@ -198,27 +207,36 @@ class _LoSamplingInputs:
     coma_responses: np.ndarray
 
 
+def _guide_image_pixel_scale(wavelength, pupil, detector):
+    """Sample the guide diffraction pattern and detector on an even pupil FFT."""
+    angular_field = (wavelength / pupil.pitch).to(
+        u.mas, equivalencies=u.dimensionless_angles()
+    )
+    detector_pixels = (angular_field / (detector.pixel_scale * u.pix)).to_value(u.one)
+    # Unit conversion can put an exact integer just above the rounding boundary.
+    detector_samples = 2 * int(np.ceil(np.nextafter(detector_pixels, 0)))
+    samples = max(4 * len(pupil.amplitude), detector_samples)
+    return angular_field / (samples * u.pix)
+
+def _guide_image_sampling(wavelength, pupil, detector):
+    pixel = _guide_image_pixel_scale(wavelength, pupil, detector)
+    half_field = detector.field_of_view * detector.pixel_scale / 2 + 70 * u.mas
+    side = 2 * (int(np.ceil((half_field / pixel).to_value(u.pix))) + 1)
+    return pixel, side
+
+
 class _PreparedAnalyticalLo:
     """Solve sensing and feedback using shared LO geometry."""
 
     @staticmethod
     def key(config, settings, diagnostics):
-        key = (
+        return (
             _AnalyticalLoGeometry.key(config, settings),
             tuple(map(id, config.ngs)),
             settings.reconstructor_noise_variance_multiplier,
             id(settings.reconstructor_noise_covariance),
             diagnostics,
         )
-        if all(star.ho_psf is not None for star in config.ngs):
-            return key
-        science = config.science_sources
-        wave = (
-            None
-            if science is None or science.wavelengths is None
-            else tuple(science.wavelengths.to_value(u.m))
-        )
-        return (*key, id(config.science_detector), wave)
 
     def __init__(
         self,
@@ -230,6 +248,7 @@ class _PreparedAnalyticalLo:
         geometry=None,
         settings=None,
         diagnostics=False,
+        guide_model=None,
     ):
         from ..ho import HoPsfModel, HoPsfRequest
 
@@ -242,17 +261,6 @@ class _PreparedAnalyticalLo:
         if any(supplied) and not all(supplied):
             raise ValueError(
                 "Supply HO PSFs for all guide stars or leave them all unset"
-            )
-        science, science_detector = config.science_sources, config.science_detector
-        if not all(supplied) and (
-            science is None
-            or science.wavelengths is None
-            or len(science.wavelengths) != 1
-            or science_detector is None
-            or science_detector.pixel_scale is None
-        ):
-            raise ValueError(
-                "Analytical guide optics require the resolved science grid"
             )
         if geometry is None:
             geometry = _AnalyticalLoGeometry(config, settings)
@@ -275,23 +283,20 @@ class _PreparedAnalyticalLo:
                 [star.ho_pixel_scale.to_value(u.mas / u.pix) for star in stars]
             )
         else:
-            guide_pixel = (
-                science_detector.pixel_scale * (wave / science.wavelengths[0])
-            ).to(u.mas / u.pix)
-            half_field = detector.field_of_view * detector.pixel_scale / 2 + 70 * u.mas
-            side = 2 * (int(np.ceil((half_field / guide_pixel).to_value(u.pix))) + 1)
+            guide_pupil = geometry.guide_pupil
+            guide_pixel, side = _guide_image_sampling(wave, guide_pupil, detector)
             guide = replace(
                 config,
+                pupil=guide_pupil,
                 science_sources=replace(
-                    science,
+                    sources,
                     directions=self.stars * u.arcsec,
-                    wavelengths=sources.wavelengths,
                     zenith=None,
                     azimuth=None,
                     magnitudes=None,
                 ),
                 science_detector=replace(
-                    science_detector,
+                    detector,
                     pixel_scale=guide_pixel,
                     field_of_view=side * u.pix,
                 ),
@@ -300,9 +305,9 @@ class _PreparedAnalyticalLo:
                 residual_high_order_loop=None,
                 detector_origin="geometric",
             )
-            spots = HoPsfModel(
-                model=model, backend=backend, precision=precision
-            ).predict(HoPsfRequest(config=guide))
+            if guide_model is None:
+                guide_model = HoPsfModel(model=model, backend=backend, precision=precision)
+            spots = guide_model.predict(HoPsfRequest(config=guide))
             images = spots.psfs / spots.full_flux
             pixels = np.full(len(images), guide_pixel.to_value(u.mas / u.pix))
         rate = geometry.controller.frame_rate

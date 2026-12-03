@@ -9,6 +9,7 @@ from astropy import units as u
 
 from ao_core.stats import compute_psf_stats
 
+from .._centroid import _centroid_count_bins
 from .._sensor import _measure_centroid_response
 from ..config import DetectorConfig
 from ..sensing import (
@@ -215,7 +216,7 @@ class NgsSensingModel:
 
     def centroid_table_bytes(self, photons: float) -> int:
         """Return the array bytes required by a prepared quadrature."""
-        count_bins = int(np.ceil(photons + 12 * np.sqrt(photons + 1) + 30)) + 1
+        count_bins = _centroid_count_bins(photons)
         # Three conditional moments include one extra count in their backing
         # arrays. The two difference arrays each have count_bins rows.
         moments = (5 * count_bins + 3) * _CENTROID_NODES

@@ -46,13 +46,10 @@ class PhaseLayer:
 
 
 def science_azimuths(sources):
-    """Return azimuths in radians, retaining any supplied on-axis direction."""
+    """Return field azimuths in radians, using zero at the field centre."""
     directions = sources.directions.to_value(u.rad)
     azimuths = np.arctan2(directions[:, 1], directions[:, 0])
-    on_axis = np.all(directions == 0, axis=1)
-    azimuths[on_axis] = (
-        0 if sources.azimuth is None else sources.azimuth[on_axis].to_value(u.rad)
-    )
+    azimuths[np.all(directions == 0, axis=1)] = 0
     return azimuths
 
 
@@ -91,23 +88,13 @@ class AtmosphericPhaseModel:
             wavelength / atmosphere.reference_wavelength.to_value(u.m)
         ) ** (6 / 5)
         outer_scale = atmosphere.outer_scale.to_value(u.m)
-        base = round(period / pitch)
-        if (
-            base < 2
-            or base % 2
-            or not np.isclose(base * pitch, period, rtol=1e-10, atol=0)
-        ):
-            raise ValueError(
-                "The Fourier period must contain an even integer number of lenslets"
-            )
-        count = 7 * base
+        base, count, kernel_side = AtmosphericPhaseModel.grid_sizes(period, pitch, optical_side)
         modes = (np.arange(count) - count // 2) / period
         fx, fy = np.meshgrid(modes, modes, indexing="ij")
         power = von_karman_spectrum(fx, fy, fried, outer_scale) / period**2
         power[0] = power[:, 0] = 0
         power[count // 2, count // 2] = 0
 
-        kernel_side = 1 << (max(count, 4 * optical_side) - 1).bit_length()
         grid = PhaseGrid(
             period,
             diameter,
@@ -138,6 +125,22 @@ class AtmosphericPhaseModel:
             for height, weight, wind_speed, wind_direction in winds
         )
         return grid, layers
+
+    @staticmethod
+    def grid_sizes(period, pitch, optical_side):
+        """Return the lenslet period, spectral side and covariance FFT side."""
+        base = round(period / pitch)
+        if (
+            base < 2
+            or base % 2
+            or not np.isclose(base * pitch, period, rtol=1e-10, atol=0)
+        ):
+            raise ValueError(
+                "The Fourier period must contain an even integer number of lenslets"
+            )
+        count = 7 * base
+        kernel_side = 1 << (max(count, 4 * optical_side) - 1).bit_length()
+        return base, count, kernel_side
 
     @staticmethod
     def tail_lags(grid, side):

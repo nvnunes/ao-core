@@ -116,6 +116,7 @@ See the [PSF measurement reference](stats.md) for the `ao_core.stats` API.
 ::: ao_core.models
     options:
       members:
+        - FullPsfCase
         - FullPsfInputs
         - FullPsfModel
         - FullPsfOutput

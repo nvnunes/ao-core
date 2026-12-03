@@ -8,6 +8,9 @@ from astropy import units as u
 
 from .atmosphere import von_karman_correlation, von_karman_variance
 
+_PUPIL_LAG_TILE = 64
+_ATMOSPHERIC_LAG_CACHE = 256
+
 
 def _correction_lags(science, terms, indices, native_count):
     """Transform the correction and its two cross terms with bounded pupil tiles."""
@@ -112,8 +115,8 @@ def _sum_correction_lags(
     points = len(waves)
     cross = np.empty((len(indices), points, modes))
     opposite_cross = np.empty_like(cross)
-    for start in range(0, points, 64):
-        tile = slice(start, min(start + 64, points))
+    for start in range(0, points, _PUPIL_LAG_TILE):
+        tile = slice(start, min(start + _PUPIL_LAG_TILE, points))
         tile_waves = waves[tile, columns]
         np.conjugate(tile_waves, out=tile_waves, where=opposite)
         spectrum = np.array(
@@ -141,7 +144,7 @@ def atmospheric_offset_covariance(atmosphere, dt, offsets):
     )
     offsets = np.asarray(offsets, dtype=np.float64).copy()
 
-    @lru_cache(maxsize=256)
+    @lru_cache(maxsize=_ATMOSPHERIC_LAG_CACHE)
     def at_frame(frame):
         shifted = offsets[None] - (frame * dt) * velocity[:, None]
         distance = np.hypot(shifted[..., 0], shifted[..., 1])

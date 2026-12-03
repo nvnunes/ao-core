@@ -116,7 +116,7 @@ def _prepare_sensing(
 ):
     pupil = make_pupil(
         configuration.pupil.amplitude,
-        configuration.pupil.static_opd.to_value(u.nm),
+        configuration.pupil.science_path_opd.to_value(u.nm),
         float(configuration.pupil.span.to_value(u.m)),
         float(configuration.telescope.diameter.to_value(u.m)),
         wavelength,
@@ -244,7 +244,7 @@ class _PreparedGrid:
         diameter = float(config.telescope.diameter.to_value(u.m))
         self.optical = optical_pupil(
             self.pupil,
-            config.pupil.static_opd.value,
+            config.pupil.science_path_opd.value,
             support,
             diameter,
             wave,

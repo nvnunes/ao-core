@@ -6,10 +6,10 @@ from dataclasses import dataclass, fields
 from ._units import _count
 
 _DEFAULT_SCIENCE_NODES = (
-    (1.0, 80, 192),
-    (5.0, 160, 192),
-    (10.0, 160, 384),
-    (20.0, 320, 768),
+    (0.002, 80, 96),
+    (3.0, 80, 144),
+    (10.0, 240, 384),
+    (20.0, 320, 384),
 )
 
 
@@ -49,7 +49,7 @@ class SamplingSettings:
     sensing_radial_nodes: int = 40
     sensing_angular_nodes: int = 48
     science_min_radial_nodes: int = 80
-    science_min_angular_nodes: int = 192
+    science_min_angular_nodes: int = 96
 
     reduced_modal_pupil_samples: int | None = None
     reduced_science_pupil_samples: int | None = None

@@ -74,6 +74,10 @@ determine the inputs and defaults required by their model.
   gain and frame rate, delay in frames, and the corresponding frame interval.
   A native low-order gain policy such as `optimize` leaves the numeric gain
   unspecified. The original policy stays available in the INI parser.
+- `[telescope] PathStaticOn` loads the science-arm aberration into
+  `Pupil.science_ncpa`. Set `Pupil.static_opd` when constructing a pupil
+  with common-path aberration. Science optics use both maps. Calculated
+  guide-star optics use the common-path map.
 - `[sensor_science] PixelScale` and `FieldOfView` give the science sampling
   in mas per pixel and the image side length in pixels.
 - `[DM]` supplies `NumberActuators`, `DmPitchs`, `DmHeights`, `InfModel`,

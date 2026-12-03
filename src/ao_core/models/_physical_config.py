@@ -405,13 +405,16 @@ class Pupil(_PhysicalRecord):
     Attributes:
         amplitude: Dimensionless field amplitude on a real, nonnegative square grid.
         pitch: Physical distance between adjacent sample centers.
-        static_opd: Optical path difference on the same grid, stored in nm.
-            Defaults to a zero map.
+        static_opd: Common-path optical path difference on the pupil grid
+            in nm. Defaults to a zero map.
+        science_ncpa: Additional science-arm optical path difference on the
+            same grid in nm. The INI reader uses `[telescope] PathStaticOn`.
     """
 
     amplitude: np.ndarray
     pitch: u.Quantity
     static_opd: u.Quantity | None = None
+    science_ncpa: u.Quantity | None = None
 
     def __post_init__(self):
         amplitude = np.asarray(self.amplitude)
@@ -437,6 +440,18 @@ class Pupil(_PhysicalRecord):
         if opd.shape != amplitude.shape:
             raise ValueError("static_opd must have the pupil amplitude shape")
         object.__setattr__(self, "static_opd", opd)
+        if self.science_ncpa is not None:
+            ncpa = _quantity(self.science_ncpa, u.nm, "science_ncpa", 2)
+            if ncpa.shape != amplitude.shape:
+                raise ValueError("science_ncpa must have the pupil amplitude shape")
+            object.__setattr__(self, "science_ncpa", ncpa)
+
+    @property
+    def science_path_opd(self) -> u.Quantity:
+        """Return the sum of common-path and science-arm OPD in nm."""
+        if self.science_ncpa is None:
+            return self.static_opd
+        return self.static_opd + self.science_ncpa
 
     @property
     def collecting_area(self) -> u.Quantity:
@@ -758,8 +773,8 @@ def _read_pupil(ini_parser, ini_path, telescope):
         amplitude = load_map(pupil_path)
     if apodizer_path is not None:
         amplitude *= load_map(apodizer_path)
-    opd = None if opd_path is None else load_map(opd_path) * u.nm
-    return Pupil(amplitude=amplitude, pitch=pitch, static_opd=opd)
+    science_ncpa = None if opd_path is None else load_map(opd_path) * u.nm
+    return Pupil(amplitude=amplitude, pitch=pitch, science_ncpa=science_ncpa)
 
 
 def _scalar(ini, section, key, unit):

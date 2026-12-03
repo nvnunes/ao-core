@@ -1,6 +1,6 @@
 """Check equivalent physical input records from files and quantities."""
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 
 import numpy as np
@@ -295,6 +295,23 @@ def test_loader_decodes_shared_inputs_once_and_extends_in_order(
         assert events == ["read", "shared"]
         assert type(result) is Configuration
     assert result.telescope.diameter == 8 * u.m
+
+
+def test_ini_static_map_is_science_arm_opd(tmp_path):
+    path = tmp_path / "system.ini"
+    path.write_text(
+        "[telescope]\nTelescopeDiameter = 8\nResolution = 4\nPathStaticOn = ncpa.fits\n",
+        encoding="utf-8",
+    )
+    science_ncpa = np.arange(16, dtype=float).reshape(4, 4)
+    fits.writeto(tmp_path / "ncpa.fits", science_ncpa)
+
+    pupil = load_ao_configuration(path).pupil
+    np.testing.assert_array_equal(pupil.static_opd.to_value(u.nm), 0)
+    np.testing.assert_array_equal(pupil.science_ncpa.to_value(u.nm), science_ncpa)
+    np.testing.assert_array_equal(pupil.science_path_opd.to_value(u.nm), science_ncpa)
+    common = replace(pupil, static_opd=np.full((4, 4), 5) * u.nm)
+    np.testing.assert_array_equal(common.science_path_opd.to_value(u.nm), science_ncpa + 5)
 
 
 def test_loader_rebinds_relative_pupil_before_decoding(tmp_path, monkeypatch):

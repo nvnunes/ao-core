@@ -217,6 +217,10 @@ def _centroid_jacobian(product, ratio, numerator, m0, d0, d1, coordinates, weigh
     return derivative
 
 
+def _centroid_count_bins(photons):
+    return int(np.ceil(photons + 12 * np.sqrt(photons + 1) + 30)) + 1
+
+
 class DirectCentroid:
     """Integrate moments and mean-response Jacobians for supplied pixel fluxes.
 
@@ -278,9 +282,7 @@ class DirectCentroid:
         scale = min(max(self.photons, 1), 10.0)
         self.times = s / (1 - s) / scale
         self.weights = weights / (1 - s) ** 2 / scale
-        self.counts = np.arange(
-            int(np.ceil(self.photons + 12 * np.sqrt(self.photons + 1) + 30)) + 1
-        )
+        self.counts = np.arange(_centroid_count_bins(self.photons))
         values = clipped_normal_laplace(
             np.append(self.counts, self.counts[-1] + 1),
             self.times,
@@ -436,6 +438,9 @@ class DirectCentroid:
         return answer
 
 
+_CENTROID_DRAW_TILE = 32_768
+
+
 def sample_centroid_errors(
     rng, flux, mean_centroids, coordinates, conversion, read_noise, threshold, count
 ):
@@ -473,8 +478,8 @@ def sample_centroid_errors(
         )
     _count(count, "count", minimum=0)
     errors = np.empty((count, 2))
-    for start in range(0, count, 32_768):
-        stop = min(start + 32_768, count)
+    for start in range(0, count, _CENTROID_DRAW_TILE):
+        stop = min(start + _CENTROID_DRAW_TILE, count)
         ids = rng.integers(len(flux), size=stop - start)
         counts = rng.poisson(flux[ids]).astype(float)
         counts += rng.normal(0, read_noise, counts.shape)

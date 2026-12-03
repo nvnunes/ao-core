@@ -38,17 +38,20 @@ def _without_science_tilt(structure, tilt):
     return projected - 0.5 * (variance[:, None] + variance[None, :])
 
 
-def _cell_weights(native_side, side):
-    """Map native sample areas to the coarser cells with unit column sums."""
+def _pupil_cells(amplitude, side):
+    """Return native-to-coarse area weights and the illuminated coarse cells."""
+    native_side = len(amplitude)
     native = np.linspace(-1, 1, native_side)
     coarse = np.linspace(-1, 1, side)
     half = 1 / (native_side - 1)
     edges = np.r_[-1 - half, (coarse[1:] + coarse[:-1]) / 2, 1 + half]
-    return np.maximum(
+    weights = np.maximum(
         0,
         np.minimum(edges[1:, None], native + half)
         - np.maximum(edges[:-1, None], native - half),
     ) / (2 * half)
+    illuminated = weights @ amplitude**2 @ weights.T > 0
+    return weights, illuminated
 
 
 def _high_structure(side, spacing, atmosphere, scale):
@@ -163,7 +166,7 @@ class CompactPupilOptics:
     ):
         support = self.support = pupil.span.to_value(u.m)
         amplitude = pupil.amplitude
-        ncpa = pupil.static_opd.to_value(u.nm)
+        ncpa = pupil.science_path_opd.to_value(u.nm)
         if remove_science_tilt:
             mask = amplitude > 0
             y_native, x_native = np.nonzero(mask)
@@ -177,10 +180,9 @@ class CompactPupilOptics:
         self.size = 4 * (self.native_side - 1)
         self.flux = np.sum(amplitude**2)
         self.diffraction_norm = np.sum(amplitude) ** 2
-        weights = _cell_weights(self.native_side, self.science_side)
+        weights, illuminated = _pupil_cells(amplitude, science_side)
         coarse_field = weights @ field @ weights.T
-        occupancy = weights @ amplitude**2 @ weights.T > 0
-        y, x = np.nonzero(occupancy)
+        y, x = np.nonzero(illuminated)
         coordinates = (
             np.column_stack((x, y)) * support / (self.science_side - 1) - support / 2
         )

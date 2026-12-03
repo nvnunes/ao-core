@@ -10,11 +10,9 @@ from astropy import units as u
 from ._exposure import atmospheric_lags, sampled_lag_indices
 from ._full_psf import FullPsfUncertainty
 from ._metric_covariance import pupil_metric_lags
-from ._pupil_sampling import PupilSampling
 from ._reference_psf import MeanPsf, mean_psf_metrics, mean_psf_tilt_hessian
 from ._units import _quantity
 from .control import integrator_noise_lags
-from .lo._temporal import _LoResponse
 from .metrics import metric_covariance, phase_responses
 from .pupil import ARCSEC
 from .uncertainty import UncertaintyMetricPrediction
@@ -44,11 +42,12 @@ class SamplingUncertaintyModel:
         positions,
         metadata,
         full_flux,
-        lo,
+        lo_response,
         noiseless,
         exposures,
-        prepared=None,
-        fields=(),
+        prepared,
+        fields,
+        noise_lags,
     ) -> FullPsfUncertainty:
         """Use the convolved images and solved LO state for every exposure.
 
@@ -67,10 +66,11 @@ class SamplingUncertaintyModel:
                 full_flux=full_flux,
                 prepared=prepared,
                 fields=fields,
-                lo=lo,
+                lo_response=lo_response,
                 noiseless=noiseless,
                 dtype=self._dtype,
                 exposures=exposures,
+                noise_lags=noise_lags,
             )
         return full_uncertainty(
             request,
@@ -78,11 +78,14 @@ class SamplingUncertaintyModel:
             positions=positions,
             pixel_scale=metadata.pixel_scale,
             full_flux=full_flux,
-            lo=lo,
+            lo_response=lo_response,
             noiseless=noiseless,
             dtype=self._dtype,
             exposures=exposures,
             backend=self._backend,
+            prepared=prepared,
+            fields=fields,
+            noise_lags=noise_lags,
         )
 
 
@@ -272,15 +275,18 @@ def reduced_uncertainty(
     full_flux,
     prepared,
     fields,
-    lo,
+    lo_response,
     noiseless,
     dtype,
     exposures,
+    noise_lags,
 ):
     """Contract covariance of the modal HO and solved LO responses."""
     config = request.config
-    frame_counts, dt, noise = _exposure_noise(lo, exposures)
+    frame_counts, dt = exposures
+    noise = noise_lags
     frames = int(frame_counts.max())
+    noise = noise[:frames]
     wind = config.atmosphere.wind_speeds.to_value(u.m / u.s)
     positive = wind[wind > 0]
     minimum = (
@@ -290,7 +296,6 @@ def reduced_uncertainty(
     )
     period = int(np.ceil(max(2 * frames, minimum / dt))) * dt
     context = prepared.correction
-    lo_response = _LoResponse(lo, context.fx, context.fy)
     wave = config.science_sources.wavelengths[0].to_value(u.m)
     pixel = pixel_scale / u.pix
     means = []
@@ -341,38 +346,35 @@ def full_uncertainty(
     positions,
     pixel_scale,
     full_flux,
-    lo,
+    lo_response,
     noiseless,
     dtype,
     exposures,
     backend,
+    prepared,
+    fields,
+    noise_lags,
 ):
     """Contract Full metric covariance on the cropped 32 × 32 pupil."""
-    frame_counts, dt, noise = _exposure_noise(lo, exposures)
+    frame_counts, _ = exposures
+    noise = noise_lags
     indices = np.unique(
         np.concatenate([sampled_lag_indices(count) for count in frame_counts])
     )
     wave = request.config.science_sources.wavelengths[0].to_value(u.m)
-    state = PupilSampling(
-        request.config,
-        wave,
-        float(request.exposures.value.max()),
-        dt,
-        int(frame_counts.max()),
-    )
-    optics, context = state.optics, state.correction
-    lo_response = _LoResponse(lo, context.fx, context.fy)
+    optics, context = prepared.optics, prepared.correction
     positions = positions.to_value(u.arcsec)
     means, variances = [], []
     for i, (image, position) in enumerate(zip(psfs, positions, strict=True)):
         target = noiseless[i].to_value(u.mas**2)
         angular = _lo_response(context, lo_response, position)
-        lags = state.lags(
+        lags = prepared.lags(
             position,
             _match_tilt(angular, context.weights, target),
             indices,
             noise,
             dtype,
+            field=fields[i],
         )
         zero = next(lags)
         diagonal = zero.diagonal()

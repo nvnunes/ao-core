@@ -3,6 +3,8 @@
 import numpy as np
 from scipy.fft import fft2
 
+_EMPIRICAL_OTF_OVERSAMPLE = 4
+
 
 def _covariance_root(covariance, inverse=False):
     values, vectors = np.linalg.eigh(covariance)
@@ -11,7 +13,7 @@ def _covariance_root(covariance, inverse=False):
     return (vectors * values ** (-0.5 if inverse else 0.5)) @ vectors.T
 
 
-def _empirical_otf(samples, pixel_mas, side, oversample=4):
+def _empirical_otf(samples, pixel_mas, side, oversample=_EMPIRICAL_OTF_OVERSAMPLE):
     """Positive CIC histogram with its assignment window removed in Fourier space.
 
     See Eq. (18) with p = 2 for the cloud-in-cell Fourier amplitude
@@ -40,7 +42,7 @@ def _empirical_otf(samples, pixel_mas, side, oversample=4):
 
 
 def covariance_matched_displacement_otfs(
-    samples, covariance, pixel_size, side, *, oversample=4
+    samples, covariance, pixel_size, side, *, oversample=_EMPIRICAL_OTF_OVERSAMPLE
 ):
     """Return OTFs for a displacement record and its two contiguous halves.
 

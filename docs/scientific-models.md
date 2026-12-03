@@ -135,9 +135,8 @@ scale in radians, must span a positive even number of lenslet pitches.
 The common high-order loop requires a gain in [0, 1], a positive frame rate,
 and a whole-frame delay. If the guide and science wavelengths differ, both
 must be in the 0.3–2.5 µm refractivity range. The predictor derives the
-refraction direction from the Cartesian science offset. For an on-axis
-point, it uses the supplied polar azimuth, or zero if the input was purely
-Cartesian.
+refraction direction from the Cartesian science offset and uses zero
+azimuth at the field centre.
 
 For two-stage correction, supply a ground-conjugate Gaussian science channel
 DM and set the residual high-order loop (`residual_high_order_loop`). The
@@ -326,17 +325,26 @@ ReducedModalPupilSamples = 64
 ReducedSciencePupilSamples = 64
 ReducedZernikeRadialOrder = 11
 ReducedRadialNodes = 80
-ReducedAngularNodes = 192
+ReducedAngularNodes = 96
 FullModalPupilSamples = 64
 FullZernikeRadialOrder = 11
 FullMinRadialNodes = 80
-FullMinAngularNodes = 192
+FullMinAngularNodes = 96
 ```
 
 Reduced uses the exact node counts for the mean PSF and shares the same
 spatial grid for uncertainty. Full uses the configured modal pupil and
 Zernike order for uncertainty, with a 32 × 32 optical pupil. Its minimum
 node counts set lower bounds on the exposure-dependent spatial grid.
+Full selects the first row that covers the longest requested exposure.
+The configured minima can raise either axis.
+
+| Exposure up to | Full radial × angular nodes |
+| ---: | ---: |
+| 2 ms | 80 × 96 |
+| 3 s | 80 × 144 |
+| 10 s | 240 × 384 |
+| 20 s | 320 × 384 |
 
 Existing INIs with `[sampling_uncertainty_model]` retain their shared
 settings. Use one section per INI.
@@ -485,28 +493,88 @@ exposure. Metric means follow science position order. Variances and
 coefficients have `(exposure, point)` axes. For duration `T`, the
 coefficient is `sqrt(T * variance) / mean` in square-root seconds.
 
-Each `FullPsfModel.predict()` call prepares one configured science
-wavelength and one guide-star asterism. All science positions share
-that call's HO preparation and LO solve.
-For sampling uncertainty, compatible exposures share the metric covariance
-lags and apply their own exposure weights. The model releases the HO images
-and LO displacement distribution after convolution unless requested through
-`requested_outputs=`.
+### Batching compatible observations
+
+A request for one configured observation uses the same scheduler and
+returns one prediction. Pass a nonempty sequence of `FullPsfCase` records to vary the asterism,
+science positions, wavelengths and exposures within one AO configuration.
+For calculated LO, supply a tuple of `NaturalGuideStar` records as the
+asterism. For fitted LO, supply a `SourceConfig` with guide directions and
+magnitudes. With `include_uncertainty=True`, give each case a duration
+vector. Each duration applies at every position and wavelength in its case.
+
+```python
+from ao_core.models import FullPsfCase
+
+cases = (
+    FullPsfCase(
+        asterism=config.ngs,
+        science_positions=[[0, 0], [10, -5]] * u.arcsec,
+        wavelengths=[2.179] * u.um,
+        exposures=[0.002, 3.0] * u.s,
+    ),
+    FullPsfCase(
+        asterism=config.ngs,
+        science_positions=[[0, 0]] * u.arcsec,
+        wavelengths=[1.654, 2.179] * u.um,
+        exposures=[3.0] * u.s,
+    ),
+)
+results = model.predict(
+    FullPsfRequest(config=config, cases=cases),
+    include_uncertainty=True,
+)
+first_case_at_k = results[0][0]
+```
+
+The batch result is always a tuple of cases, each containing a tuple of
+predictions in wavelength order. Within each prediction,
+the PSF cube follows science position order and sampling variance follows
+exposure and science position order. Each wavelength retains its own
+metadata and full-plane flux.
+
+Within a batch, the model solves LO once per distinct asterism.
+It processes the union of science positions at each wavelength and shares the HO images
+across cases. Sampling uncertainty prepares the common LO temporal response
+once per asterism and wavelength and evaluates its position-dependent
+contribution at each science point. Compatible exposures share metric covariance lags
+and apply their own weights. Reduced reuses a science point's pupil coherence
+for every matching asterism and exposure, then releases it before the next point.
+Full uses the grid and Fourier period for the longest exposure in the
+original request. A shorter exposure can therefore have a different variance
+than in a standalone request. Preparation is released at the end of each call.
+
+Explicit batches have a default budget of 4 GB (4,000,000,000 bytes) for
+estimated peak AO Core execution buffers and results. Set a positive integer
+`max_buffer_bytes` to override the default or to check a configured
+observation. An oversized batch raises `MemoryError` before prediction and
+reports the estimate and limit. Callers choose how to group their requests.
+
+For supplied science images, use `FullPsfInputs.science_ho_shape` to bound
+rows and columns across wavelengths if images can exceed the resolved
+detector dimensions or its field of view is unavailable. An oversized
+returned image raises `ValueError`. Allow headroom for loaded products,
+provider-sized inputs and numeric library overhead.
 
 ### Supplying prediction inputs
 
 Pass a `FullPsfInputs` record to `predict(inputs=...)`. The optional
-`science_ho` lookup supplies field images in request order with their
-native metadata and full-plane flux. AO Core selects this source
-independently of CLTC. If omitted, HOPC generates the science images.
+`science_ho` lookup returns images in the order of the positions in each
+query, with their native metadata and full-plane flux. For one configured
+observation, AO Core passes every requested position in order, including
+repeats. For explicit batches, it queries all distinct positions once per
+wavelength within the batch. Each returned cube shares detector
+sampling, pupil, telescope diameter and full-plane flux.
+AO Core selects the science source independently of CLTC. If omitted,
+HOPC generates the images.
 
 For CLTC, the complete `lo` provider selects fitted inputs and skips
 the `ngs_ho` callback. Its lookups supply sensing and covariance
 values, normalized Fourier tables for Fourier blur, and NGS metrics and
 a noise prior lookup for multi-NGS reconstruction. AO Core evaluates
 the prior with the measured EE and FWHM and incident photons per frame.
-Use the configured low-order positions and magnitudes for the fitted
-lookup. Fitted CLTC supports Gaussian and Fourier blur. When sampling
+The fitted lookup uses the guide positions and magnitudes from each
+batch case or the configured low-order sources for a single request. Fitted CLTC supports Gaussian and Fourier blur. When sampling
 uncertainty is requested, AO Core reuses fitted sensing values and the solved
 control. It computes the temporal response from the resolved pupil and
 atmosphere, and matches the zero-lag noiseless tilt covariance to the fitted

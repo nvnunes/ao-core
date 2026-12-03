@@ -88,7 +88,11 @@ class LoInputProvider(Protocol):
         ngs_positions: u.Quantity,
         ngs_magnitudes: u.Quantity,
     ) -> LoInputs:
-        """Return the controller, fitted sensing values and incident counts."""
+        """Return the controller, fitted sensing values and incident counts.
+
+        Family refers to each star's original asterism. A grouped query for
+        the single family may contain stars from several one-star asterisms.
+        """
         ...
 
     def lookup_ngs_ho_metrics(
@@ -116,7 +120,10 @@ class LoInputProvider(Protocol):
         ngs_positions: u.Quantity,
         ngs_magnitudes: u.Quantity,
     ) -> tuple[NormalizedCentroidErrorFourierTable, ...]:
-        """Return the normalized Fourier table for each supplied guide star."""
+        """Return normalized Fourier tables in input star order.
+
+        Use the same originating-asterism family as the sensing query.
+        """
         ...
 
     def lookup_unfiltered_lo_covariances(
@@ -135,7 +142,11 @@ class LoInputProvider(Protocol):
         ngs_positions: u.Quantity,
         science_positions: u.Quantity,
     ) -> FilteredLoCovariances:
-        """Evaluate the five covariance blocks at the solved feedback strengths."""
+        """Evaluate covariance blocks at these solved feedback strengths.
+
+        Return blocks in the supplied guide and science order. Queries
+        grouped across cases may repeat positions.
+        """
         ...
 
 
@@ -160,23 +171,42 @@ def solve_supplied_lo(
     return result
 
 
+def _guide_lo_query(positions, magnitudes):
+    n = len(positions)
+    if positions.shape != (n, 2) or magnitudes.shape != (n,) or not n:
+        raise ValueError("Guide-star positions and magnitudes must be aligned")
+    if len(np.unique(positions.to_value(u.arcsec), axis=0)) != n:
+        raise ValueError("Guide-star positions must be distinct")
+    return {
+        "family": "single" if n == 1 else "multi",
+        "ngs_positions": positions,
+        "ngs_magnitudes": magnitudes,
+    }
+
+
 def _solve_supplied_lo(
     provider, *, ngs_positions, ngs_magnitudes, science_positions, dtype, error_breakdown
 ):
-    n, m = len(ngs_positions), len(science_positions)
-    if ngs_positions.shape != (n, 2) or ngs_magnitudes.shape != (n,) or not n:
-        raise ValueError("Guide-star positions and magnitudes must be aligned")
-    if len(np.unique(ngs_positions.to_value(u.arcsec), axis=0)) != n:
-        raise ValueError("Guide-star positions must be distinct")
-    if science_positions.shape != (m, 2) or not m:
-        raise ValueError("Science positions must have shape (points, 2)")
-    family = "single" if n == 1 else "multi"
-    guide = {
-        "family": family,
-        "ngs_positions": ngs_positions,
-        "ngs_magnitudes": ngs_magnitudes,
-    }
+    guide = _guide_lo_query(ngs_positions, ngs_magnitudes)
     inputs = provider.lookup_lo_inputs(**guide)
+    control, guide_covariance = _solve_fitted_control(provider, ngs_positions, inputs)
+    blocks = _fitted_covariance_blocks(
+        provider, ngs_positions, science_positions, control, guide_covariance,
+        error_breakdown=error_breakdown,
+    )
+    blur = _fitted_blur_model(provider, guide, inputs, dtype)
+    result = blur.compute_blur(
+        control=control,
+        covariance_blocks=blocks,
+        sensing_variances=inputs.sensing_variances,
+        coma_responses=inputs.coma_responses,
+    )
+    return result, inputs
+
+
+def _solve_fitted_control(provider, ngs_positions, inputs):
+    n = len(ngs_positions)
+    guide_covariance = None
     if (
         inputs.sensing_gains.shape != (n,)
         or inputs.sensing_variances.shape != (n,)
@@ -230,11 +260,23 @@ def _solve_supplied_lo(
         sensing_gains=inputs.sensing_gains,
         reconstructor_covariances=design,
     )
-    filtered = provider.lookup_filtered_lo_covariances(
-        feedback_strengths=control.scalar_feedback.strengths,
-        ngs_positions=ngs_positions,
-        science_positions=science_positions,
-    )
+    return control, guide_covariance
+
+
+def _fitted_covariance_blocks(
+    provider, ngs_positions, science_positions, control, guide_covariance,
+    *, error_breakdown, filtered=None,
+):
+    n, m = len(ngs_positions), len(science_positions)
+    if science_positions.shape != (m, 2) or not m:
+        raise ValueError("Science positions must have shape (points, 2)")
+    covariance = provider.lookup_unfiltered_lo_covariances
+    if filtered is None:
+        filtered = provider.lookup_filtered_lo_covariances(
+            feedback_strengths=control.scalar_feedback.strengths,
+            ngs_positions=ngs_positions,
+            science_positions=science_positions,
+        )
     science_tilt = covariance(
         left_positions=science_positions,
         right_positions=science_positions,
@@ -249,17 +291,13 @@ def _solve_supplied_lo(
                 right_positions=ngs_positions,
             )[0]
         )
-        science_guide = (
-            covariance(
-                left_positions=np.repeat(science_positions, n, axis=0),
-                right_positions=np.tile(ngs_positions, (m, 1)),
-            )
-            .reshape(m, n, 2, 2)
-            .transpose(0, 2, 1, 3)
-            .reshape(m, 2, 2 * n)
-        )
-        unfiltered = guide_tilt.to_value(u.mas**2), science_guide.to_value(u.mas**2)
-    blocks = LoBlurModel.CovarianceBlocks(
+        science_guide = covariance(
+            left_positions=np.repeat(science_positions, n, axis=0),
+            right_positions=np.tile(ngs_positions, (m, 1)),
+        ).to_value(u.mas**2)
+        science_guide = science_guide.reshape(m, n, 2, 2).transpose(0, 2, 1, 3)
+        unfiltered = guide_tilt.to_value(u.mas**2), science_guide.reshape(m, 2, 2 * n)
+    return LoBlurModel.CovarianceBlocks(
         science_tilt=science_tilt,
         filtered_tilt=filtered.filtered_tilt,
         science_filtered_tilt=filtered.science_filtered_tilt,
@@ -268,8 +306,12 @@ def _solve_supplied_lo(
         science_filtered_coma=filtered.science_filtered_coma,
         unfiltered_tilt=unfiltered,
     )
+
+
+def _fitted_blur_model(provider, guide, inputs, dtype, *, normalized=None):
     if provider.noise_model == "fourier":
-        normalized = provider.lookup_normalized_centroid_error(**guide)
+        if normalized is None:
+            normalized = provider.lookup_normalized_centroid_error(**guide)
         tables = tuple(
             table.scale(variance)
             for table, variance in zip(
@@ -281,10 +323,4 @@ def _solve_supplied_lo(
         blur = GaussianBlurModel(dtype=dtype)
     else:
         raise ValueError("Supplied LO inputs require Gaussian or Fourier blur")
-    result = blur.compute_blur(
-        control=control,
-        covariance_blocks=blocks,
-        sensing_variances=inputs.sensing_variances,
-        coma_responses=inputs.coma_responses,
-    )
-    return result, inputs
+    return blur

@@ -42,6 +42,7 @@ from ._fourier_centroid_error import (
 if TYPE_CHECKING:
     from ._supplied import LoInputProvider
 
+_CENTROID_FFT_SIDE = 2048
 _ONE_NGS_NOISE_FRAMES = 2**20
 _MULTI_NGS_NOISE_FRAMES = 2**18
 
@@ -158,6 +159,8 @@ class LoBlurModel:
         Reduced uses Gaussian displacement. Full samples centroid errors
         through the solved feedback controller. A sequential predictor
         retains the most recent resolved guide measurements and loop.
+        Calculated guide images use the pupil, sensing wavelength and LO
+        detector to set their sampling.
         """
         if type(self) is not LoBlurModel:
             raise TypeError("Use LoBlurModel for configuration-based prediction")
@@ -220,6 +223,28 @@ class LoBlurModel:
         return result, sampling
 
     def _predict_analytical(self, request, *, requested_outputs):
+        state = self._prepare_analytical(request)
+        blur = self._analytical_blur_model(state)
+        blocks = state.covariances.filtered_covariances(
+            state.stars,
+            request.config.science_sources.directions.to_value(u.arcsec),
+            state.control.scalar_feedback.strengths,
+            error_breakdown=request.error_breakdown,
+        )
+        result = blur.compute_blur(
+            control=state.control,
+            covariance_blocks=blocks,
+            sensing_variances=state.variances,
+            coma_responses=state.coma_responses,
+        )
+        if request.sensing_diagnostics:
+            result = replace(result, sensing=state.sensing_diagnostics)
+        sampling = (
+            state.sampling_inputs() if _LoOutput.SAMPLING_INPUTS in requested_outputs else None
+        )
+        return result, sampling
+
+    def _prepare_analytical(self, request, *, guide_model=None):
         from ._analytical import _AnalyticalLoGeometry, _PreparedAnalyticalLo
 
         config = request.config
@@ -247,9 +272,13 @@ class LoBlurModel:
                 geometry=geometry,
                 settings=settings,
                 diagnostics=request.sensing_diagnostics,
+                guide_model=guide_model,
             )
             object.__setattr__(self, "_analytical", state)
-        mode = settings.noise_model or (
+        return state
+
+    def _analytical_blur_model(self, state):
+        mode = state.settings.noise_model or (
             "gaussian" if self.model == "reduced" else "sampled"
         )
         frames = centroid_noise_frames(len(state.stars))
@@ -259,7 +288,7 @@ class LoBlurModel:
             tables = tuple(
                 CentroidErrorFourierTable.from_samples(
                     draws * u.mas,
-                    fft_side=2048,
+                    fft_side=_CENTROID_FFT_SIDE,
                     frequency_band=0.025 / u.mas,
                 )
                 for draws in state.sample_noise(frames)
@@ -271,24 +300,7 @@ class LoBlurModel:
                 sample_noise=state.sample_noise,
                 frames=frames,
             )
-        blocks = state.covariances.filtered_covariances(
-            state.stars,
-            config.science_sources.directions.to_value(u.arcsec),
-            state.control.scalar_feedback.strengths,
-            error_breakdown=request.error_breakdown,
-        )
-        result = blur.compute_blur(
-            control=state.control,
-            covariance_blocks=blocks,
-            sensing_variances=state.variances,
-            coma_responses=state.coma_responses,
-        )
-        if request.sensing_diagnostics:
-            result = replace(result, sensing=state.sensing_diagnostics)
-        sampling = (
-            state.sampling_inputs() if _LoOutput.SAMPLING_INPUTS in requested_outputs else None
-        )
-        return result, sampling
+        return blur
 
     @staticmethod
     def validate_covariance(matrix: NDArray, name: str) -> None:
@@ -424,6 +436,20 @@ class LoBlurModel:
         feedback strengths, measurement-noise variances in mas², and a
         (star, coma order) array of sensing responses in mas per nm OPD.
         """
+        terms, residual, error_breakdown = self._field_covariances(
+            control, covariance_blocks, sensing_variances, coma_responses
+        )
+        return self.Result(
+            terms=terms,
+            residual_covariance=residual,
+            displacement_distribution=self.displacement_distribution(
+                control, residual.noiseless, residual.command_noise
+            ),
+            error_breakdown=error_breakdown,
+            control=control,
+        )
+
+    def _field_covariances(self, control, covariance_blocks, sensing_variances, coma_responses):
         terms, residual = _assemble_prediction_covariances(
             covariance_blocks, control, coma_responses, sensing_variances
         )
@@ -438,15 +464,7 @@ class LoBlurModel:
                 science_ngs_tilt=science_ngs_tilt,
                 dtype=self.dtype,
             )
-        return self.Result(
-            terms=terms,
-            residual_covariance=residual,
-            displacement_distribution=self.displacement_distribution(
-                control, residual.noiseless, residual.command_noise
-            ),
-            error_breakdown=error_breakdown,
-            control=control,
-        )
+        return terms, residual, error_breakdown
 
     def displacement_distribution(
         self, control: TipTiltControl, noiseless: u.Quantity, command_noise: u.Quantity

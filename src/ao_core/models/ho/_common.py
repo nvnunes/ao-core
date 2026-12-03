@@ -27,6 +27,15 @@ from ._covariance import _slope_response, sensor_mean_rows
 from ._optics import NATIVE_OPTICAL_SIDE
 from ._responses import GaussianDm, PreparedDm, PreparedWfs, ShackHartmannWfs
 
+_COMA_PROJECTION_TILE = 4096
+_PHASE_COMMAND_BUFFER_BYTES = 256 * 1024**2
+
+
+def _phase_command_batch_size(points, common_actuators):
+    return max(
+        1, _PHASE_COMMAND_BUFFER_BYTES // (np.dtype(np.float64).itemsize * points * common_actuators)
+    )
+
 
 @dataclass(frozen=True)
 class _PreparedCorrection:
@@ -286,8 +295,8 @@ def project_common_correction(
     projection = np.zeros(
         (modes.shape[1], len(correction.common_dm.actuator_positions))
     )
-    for start in range(0, len(coordinates), 4096):
-        part = slice(start, start + 4096)
+    for start in range(0, len(coordinates), _COMA_PROJECTION_TILE):
+        part = slice(start, start + _COMA_PROJECTION_TILE)
         phase = correction.common_dm.phase_response(coordinates[part] * u.m)
         projection += modes[part].T @ phase
 

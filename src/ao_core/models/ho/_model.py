@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from enum import Enum, auto
 from functools import partial
 from numbers import Real
 from pathlib import Path
@@ -28,6 +27,7 @@ from ._atmosphere import AtmosphericPhaseModel, science_azimuths
 from ._chromatic import ChromaticPhaseModel
 from ._common import (
     _field_batches,
+    _phase_command_batch_size,
     _PreparedCorrection,
     default_common_components,
     prepare_correction,
@@ -386,6 +386,14 @@ def decode_ho_psf(ini_source: IniSource, config: Configuration) -> HoPsfConfigur
     )
 
 
+def _diffraction_fft_side(pupil_pitch, period, image_side):
+    return max(image_side, 2 * round(period / (2 * pupil_pitch)))
+
+
+def _varying_opd(illuminated_opd):
+    return np.any(illuminated_opd != illuminated_opd[0])
+
+
 def _diffraction_image(amplitude, pupil_pitch, period, image_side, detector_origin):
     """Sample the squared pupil transform, then crop at the selected origin."""
     pupil_side = len(amplitude)
@@ -394,7 +402,7 @@ def _diffraction_image(amplitude, pupil_pitch, period, image_side, detector_orig
             "science detector pixel scale gives a Fourier period smaller than the pupil grid"
         )
 
-    fft_side = max(image_side, 2 * round(period / (2 * pupil_pitch)))
+    fft_side = _diffraction_fft_side(pupil_pitch, period, image_side)
     pitch_ratio = period / (fft_side * pupil_pitch)
     if not np.isclose(pitch_ratio, 1.0, rtol=0.0, atol=8 * np.finfo(float).eps):
         optical_side = min(fft_side, round(pupil_side / pitch_ratio))
@@ -463,10 +471,6 @@ class _PreparedFullCorrection:
     probe_pairs: np.ndarray | None
     probe_rows: Tensor | None
     probe_cross_pairs: np.ndarray | None
-
-
-class _HoOutput(Enum):
-    REDUCED_FIELDS = auto()
 
 
 class HoPsfModel:
@@ -662,29 +666,19 @@ class HoPsfModel:
         equal sample weights. Full weights the fit by pupil intensity.
         Both models share the diffraction-only calculation.
         """
-        prediction, _, _ = self._predict(request)
-        return prediction
+        return self._predict(request)
 
     def _predict(
-        self,
-        request: HoPsfRequest,
-        *,
-        provider: ScienceHoLookup | None = None,
-        requested_outputs: tuple[_HoOutput, ...] = (),
+        self, request: HoPsfRequest, *, provider: ScienceHoLookup | None = None
     ):
         if not isinstance(request, HoPsfRequest):
             raise TypeError("request must be a HoPsfRequest")
         if provider is None:
-            return self._predict_analytical(request, requested_outputs=requested_outputs)
+            return self._predict_analytical(request)
+        return _lookup_science_ho(request.config, provider)
 
-        prediction = _lookup_science_ho(request.config, provider)
-        if _HoOutput.REDUCED_FIELDS in requested_outputs:
-            prepared, fields = self._prepare_reduced_fields(request.config, prediction)
-            return prediction, prepared, fields
-        return prediction, None, ()
-
-    def _predict_analytical(self, request, *, requested_outputs):
-        config = request.config
+    @staticmethod
+    def _science_layout(config):
         if config.pupil is None:
             raise ValueError("HO PSF prediction requires a resolved pupil")
         if config.telescope is None or config.telescope.diameter is None:
@@ -718,68 +712,55 @@ class HoPsfModel:
         wavelength = sources.wavelengths[0]
         pixel_scale = detector.pixel_scale * u.pix
         period = wavelength.to_value(u.m) / pixel_scale.to_value(u.rad)
-        wave = wavelength.to_value(u.m)
-        retain_fields = _HoOutput.REDUCED_FIELDS in requested_outputs
-        prepared, fields = None, ()
-        if config.atmosphere is not None and self.model == "reduced":
-            from ._reduced import prepare_reduced
-
-            key = self._full_correction_key(config, period, wave, image_side) + (
-                config.sampling_uncertainty_model,
-            )
-            cached = self._reduced_correction
-            if cached is not None and cached[0] == key:
-                prepared = cached[1]
-            else:
-                self._reduced_correction = None
-                del cached
-                prepared = prepare_reduced(config, period, wave, int(image_side))
-                self._reduced_correction = key, prepared
-            images, full_flux, fields = prepared.predict(
-                config,
-                int(image_side),
-                backend=self.backend,
-                precision=self.precision,
-                retain_fields=retain_fields,
-            )
-        else:
-            images, full_flux = self._predict_full(
-                config, period, wave, int(image_side)
-            )
-        psfs = np.frombuffer(images.tobytes(), dtype=images.dtype).reshape(images.shape)
-        if psfs.ndim == 2:
-            psfs = np.broadcast_to(psfs, (len(sources.directions), *psfs.shape))
-        prediction = HoPsfPrediction(
-            positions=sources.directions,
-            psfs=psfs,
-            metadata=PsfMetadata(
-                wavelength=wavelength,
-                pixel_scale=pixel_scale,
-                tel_diameter=config.telescope.diameter,
-                tel_pupil=u.Quantity(config.pupil.amplitude, u.one, copy=False),
-            ),
-            full_flux=full_flux,
+        metadata = PsfMetadata(
+            wavelength=wavelength,
+            pixel_scale=pixel_scale,
+            tel_diameter=config.telescope.diameter,
+            tel_pupil=u.Quantity(config.pupil.amplitude, u.one, copy=False),
         )
-        return prediction, prepared if retain_fields else None, fields
+        return int(image_side), period, metadata
 
-    def _prepare_reduced_fields(self, config, images):
+    def _prepare_reduced(self, config, period, wave, image_side):
         from ._reduced import prepare_reduced
 
-        wave = config.science_sources.wavelengths[0].to_value(u.m)
-        prepared = prepare_reduced(config, None, wave, None)
-        fields = tuple(
-            prepared.field(xy, backend=self.backend, dtype=np.dtype(self.precision))
-            for xy in images.positions.to_value(u.arcsec)
+        key = self._full_correction_key(config, period, wave, image_side) + (
+            config.sampling_uncertainty_model,
         )
-        return prepared, fields
+        cached = self._reduced_correction
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        self._reduced_correction = None
+        del cached
+        prepared = prepare_reduced(config, period, wave, image_side)
+        self._reduced_correction = key, prepared
+        return prepared
+
+    def _predict_analytical(self, request):
+        config = request.config
+        image_side, period, metadata = self._science_layout(config)
+        positions = config.science_sources.directions
+        wave = metadata.wavelength.to_value(u.m)
+        if config.atmosphere is not None and self.model == "reduced":
+            prepared = self._prepare_reduced(config, period, wave, image_side)
+            images, full_flux = prepared.predict(
+                positions, image_side, backend=self.backend, precision=self.precision
+            )
+        else:
+            images, full_flux = self._predict_full(config, period, wave, image_side)
+        psfs = np.frombuffer(images.tobytes(), dtype=images.dtype).reshape(images.shape)
+        if psfs.ndim == 2:
+            psfs = np.broadcast_to(psfs, (len(positions), *psfs.shape))
+        return HoPsfPrediction(
+            positions=positions, psfs=psfs, metadata=metadata, full_flux=full_flux
+        )
 
     def _predict_full(self, config, period, wavelength, image_side):
-        opd = config.pupil.static_opd.to_value(u.m)
+        opd = config.pupil.science_path_opd.to_value(u.m)
         amplitude = config.pupil.amplitude
         illuminated = amplitude > 0
         illuminated_opd = opd[illuminated]
         phase = None
-        if np.any(illuminated_opd != illuminated_opd[0]):
+        if _varying_opd(illuminated_opd):
             if config.static_opd_sampling is None:
                 raise ValueError("Varying static OPD requires static_opd_sampling")
             illuminated_opd -= illuminated_opd[0]
@@ -973,7 +954,7 @@ class HoPsfModel:
             config, period, image_side, phase, pupil, field, optics, high_lags, metal
         )
         # Bound the intermediate phase/command arrays for larger fields.
-        batch_size = max(1, (256 * 1024**2) // (8 * len(basis) * len(weights)))
+        batch_size = _phase_command_batch_size(len(basis), len(weights))
         if metal_queries is not None:
             batch_size = min(batch_size, metal_queries.direction_batch_size)
         science_matrices = None

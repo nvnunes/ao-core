@@ -11,18 +11,31 @@ from .pupil import ARCSEC, make_pupil, optical_pupil
 
 _PUPIL_SIDE = 32
 
+def _full_sampling_nodes(settings, duration):
+    minimum = (
+        settings.full_min_radial_nodes or settings.science_min_radial_nodes,
+        settings.full_min_angular_nodes or settings.science_min_angular_nodes,
+    )
+    return settings._science_nodes(duration, minimum=minimum)
+
+
+def _temporal_fourier_count(diameter, winds, dt, frames):
+    moving = winds[winds > 0]
+    crossing = 4 * diameter / moving.min() / dt if len(moving) else 0
+    return int(np.ceil(max(2 * frames, crossing)))
+
 
 class PupilSampling:
     """Prepare the modal correction and pupil used by Full uncertainty."""
 
-    def __init__(self, config, wave, duration, dt, frames):
+    def __init__(self, config, wave, duration, dt, frames, *, atmospheric_lags=None):
         settings = config.sampling_uncertainty_model
         projected = project_modal_geometry(config)
         pupil = config.pupil
         diameter = config.telescope.diameter.to_value(u.m)
         optics_inputs = (
             pupil.amplitude,
-            pupil.static_opd.to_value(u.nm),
+            pupil.science_path_opd.to_value(u.nm),
             pupil.span.to_value(u.m),
             diameter,
             wave,
@@ -44,11 +57,7 @@ class PupilSampling:
             remove_science_tilt=True,
         )
         self.directional = has_directional_modal_correction(config)
-        minimum = (
-            settings.full_min_radial_nodes or settings.science_min_radial_nodes,
-            settings.full_min_angular_nodes or settings.science_min_angular_nodes,
-        )
-        radial, angular = settings._science_nodes(duration, minimum=minimum)
+        radial, angular = _full_sampling_nodes(settings, duration)
         self.correction = correction = ModalHoCorrection(
             projected,
             modal,
@@ -66,9 +75,11 @@ class PupilSampling:
             for start in range(0, radial, rings_per_tile)
         ]
         offsets, self.pairs = optics.pupil_offsets
-        self.atmosphere_at_frame = atmospheric_offset_covariance(
-            atmosphere, dt, offsets
-        )
+        if atmospheric_lags is not None and np.array_equal(atmospheric_lags[0], offsets):
+            self.atmosphere_at_frame = atmospheric_lags[1]
+        else:
+            self.atmosphere_at_frame = atmospheric_offset_covariance(atmosphere, dt, offsets)
+        self.atmospheric_lags = offsets, self.atmosphere_at_frame
         positions = optics.pupil.coordinates
         self.waves = np.exp(
             2j * np.pi * (positions @ np.stack((correction.fx, correction.fy)))
@@ -83,9 +94,7 @@ class PupilSampling:
             (self.ramps, self._remove_tilt(optics.pupil.basis[2:].T))
         )
         winds = atmosphere.wind_speeds.to_value(u.m / u.s)
-        moving = winds[winds > 0]
-        crossing = 4 * diameter / moving.min() / dt if len(moving) else 0
-        self.native_count = int(np.ceil(max(2 * frames, crossing)))
+        self.native_count = _temporal_fourier_count(diameter, winds, dt, frames)
         self.bins = np.rint(correction.frequencies * (self.native_count * dt)).astype(
             int
         )
@@ -94,8 +103,8 @@ class PupilSampling:
         q = self.projection
         return values - q @ (q.T @ values)
 
-    def lags(self, position, residual_tilt, indices, noise, dtype):
-        """Yield one pupil covariance per lag, including mixed HO–LO terms."""
+    def field(self, position):
+        """Resolve the directional HO response for one science field position."""
         context = self.correction
         direction = position * ARCSEC
         high = context.common
@@ -112,10 +121,16 @@ class PupilSampling:
                         layer.start + ring.stop * angular,
                     )
                     high[:, tile] = context.field_correction(reconstructor, tile, 1)[0]
+        phase = np.exp(2j * np.pi * (context.spatial @ direction))
+        return high, phase
+
+    def lags(self, position, residual_tilt, indices, noise, dtype, *, field=None):
+        """Yield one pupil covariance per lag, including mixed HO–LO terms."""
+        context = self.correction
+        high, phase = self.field(position) if field is None else field
         # The restored phase is the tilt-removed atmospheric source minus
         # the modal HO correction plus the residual LO angular ramp.
         correction = np.vstack((-residual_tilt / context.scale, high))
-        phase = np.exp(2j * np.pi * (context.spatial @ direction))
         blocks = half_plane_correction_lags(
             phase,
             correction,

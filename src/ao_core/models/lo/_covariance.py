@@ -53,6 +53,14 @@ class _ComaFourierResponse:
     frequencies: tuple[np.ndarray, ...]
 
 
+def _coma_frequency_mask():
+    spacing = _COMA_GRID_WIDTH / _COMA_GRID_SIDE
+    fx = np.fft.rfftfreq(_COMA_GRID_SIDE, spacing)[None, :]
+    fy = np.fft.fftfreq(_COMA_GRID_SIDE, spacing)[:, None]
+    mask = (fx * fx + fy * fy < _COMA_FREQUENCY_CUTOFF**2) & ((fx != 0) | (fy != 0))
+    return fx, fy, mask
+
+
 def _deposit(weights, coordinates, size, width):
     """Deposit sampled modal weights with the reference bilinear convention."""
     positions = coordinates * size / width
@@ -95,13 +103,9 @@ class ResidualComaCovarianceModel:
         atmosphere = configuration.atmosphere
         phase_wavelength = float(atmosphere.reference_wavelength.to_value(u.m))
         size, width = _COMA_GRID_SIDE, _COMA_GRID_WIDTH
-        fy, fx = np.meshgrid(
-            np.fft.fftfreq(size, width / size),
-            np.fft.rfftfreq(size, width / size),
-            indexing="ij",
-        )
-        mask = (fx * fx + fy * fy < _COMA_FREQUENCY_CUTOFF**2) & ((fx != 0) | (fy != 0))
-        kx, ky = fx[mask], fy[mask]
+        fx, fy, mask = _coma_frequency_mask()
+        y, x = mask.nonzero()
+        kx, ky = fx[0, x], fy[y, 0]
         tilt = rfft2(
             _deposit(pupil.tilt.astype(np.float64), pupil.coordinates, size, width)
         ).conj()[:, mask]

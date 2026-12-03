@@ -10,18 +10,17 @@ from typing import TYPE_CHECKING, Literal
 import numpy as np
 from astropy import units as u
 
-from ._units import _quantity
-from .ho import HoPsfConfiguration, HoPsfModel, HoPsfPrediction, HoPsfRequest
-from .ho._model import NgsHoLookup, ScienceHoLookup, _HoOutput
+from ._units import _PhysicalRecord, _quantity
+from .config import NaturalGuideStar, SourceConfig
+from .ho import HoPsfConfiguration, HoPsfModel, HoPsfPrediction
+from .ho._model import NgsHoLookup, ScienceHoLookup
 from .lo import (
     FourierCentroidErrorDistribution,
     LoBlurModel,
-    LoBlurRequest,
     LoSensingSettings,
     LowOrderDistribution,
     SampledCentroidErrorDistribution,
 )
-from .lo._blur import _LoOutput
 from .lo._supplied import LoInputProvider
 from .optics import (
     apply_finite_fov_otfs,
@@ -29,6 +28,8 @@ from .optics import (
     image_plane_gaussian_otf,
 )
 from .residual import TiltErrorBreakdown
+
+_DEFAULT_BATCH_BUFFER_BYTES = 4_000_000_000
 
 if TYPE_CHECKING:
     from .uncertainty import UncertaintyMetricPrediction
@@ -40,15 +41,26 @@ class FullPsfInputs:
 
     Fitted LO inputs take precedence over the guide image callback.
     Science HO selection is independent of the LO input path.
+    For buffer planning, `science_ho_shape` bounds the supplied image rows
+    and columns at every wavelength. Set it when images can exceed the
+    detector field of view or when the field of view is unavailable.
     """
 
     science_ho: ScienceHoLookup | None = None
     ngs_ho: NgsHoLookup | None = None
     lo: LoInputProvider | None = None
+    science_ho_shape: tuple[int, int] | None = None
 
     def __post_init__(self):
         if self.lo is not None and not isinstance(self.lo, LoInputProvider):
             raise TypeError("Precomputed LO inputs must implement LoInputProvider")
+        if self.science_ho_shape is not None:
+            if self.science_ho is None:
+                raise ValueError("science_ho_shape requires a science HO lookup")
+            if len(self.science_ho_shape) != 2 or any(
+                type(size) is not int or size < 1 for size in self.science_ho_shape
+            ):
+                raise ValueError("science_ho_shape must contain two positive integers")
 
 
 class FullPsfOutput(Enum):
@@ -70,25 +82,99 @@ class FullPsfOutput(Enum):
 
 
 @dataclass(frozen=True, kw_only=True, eq=False)
+class FullPsfCase(_PhysicalRecord):
+    """One asterism and the field, wavelengths and exposures to predict.
+
+    Use resolved natural guide stars for calculated LO or a SourceConfig
+    with aligned directions and magnitudes for fitted LO. Science positions
+    are Cartesian arcsecond pairs. Each exposure applies to every position
+    and wavelength in the case. Axis order and repetitions are preserved.
+    """
+
+    asterism: tuple[NaturalGuideStar, ...] | SourceConfig
+    science_positions: u.Quantity
+    wavelengths: u.Quantity
+    exposures: u.Quantity | None = None
+
+    def __post_init__(self):
+        guide = self.asterism
+        if isinstance(guide, SourceConfig):
+            if guide.directions is None or guide.magnitudes is None:
+                raise ValueError("A fitted asterism requires directions and magnitudes")
+        else:
+            guide = tuple(guide)
+            if not guide or not all(isinstance(star, NaturalGuideStar) for star in guide):
+                raise TypeError("asterism must contain resolved NaturalGuideStar records")
+            object.__setattr__(self, "asterism", guide)
+        positions = _quantity(self.science_positions, u.arcsec, "science_positions", 2)
+        if positions.shape[1] != 2:
+            raise ValueError("science_positions must contain x/y pairs")
+        object.__setattr__(self, "science_positions", positions)
+        object.__setattr__(self, "wavelengths", _positive_axis(self.wavelengths, u.m, "wavelengths"))
+        if self.exposures is not None:
+            object.__setattr__(self, "exposures", _positive_axis(self.exposures, u.s, "exposures"))
+
+
+def _positive_axis(values, unit, name):
+    values = _quantity(values, unit, name, 1)
+    if np.any(values.value <= 0):
+        raise ValueError(f"{name} must be a nonempty vector of positive values")
+    return values
+
+
+@dataclass(frozen=True, kw_only=True, eq=False)
 class FullPsfRequest:
-    """One resolved AO configuration and optional whole-frame exposures."""
+    """A shared AO configuration and ordered prediction cases.
+
+    With cases supplied, the case geometry replaces the observing directions,
+    science wavelengths and guide stars in config. Leave request-level
+    exposures unset and supply durations on each case for sampling uncertainty.
+    For one configured observation, omit cases and configure exactly one
+    science wavelength. Set request-level exposures to request sampling uncertainty.
+    """
 
     config: HoPsfConfiguration
     exposures: u.Quantity | None = None
     lo_settings: LoSensingSettings = field(default_factory=LoSensingSettings)
+    cases: tuple[FullPsfCase, ...] | None = None
 
     def __post_init__(self):
         if not isinstance(self.config, HoPsfConfiguration):
             raise TypeError("config must be a HoPsfConfiguration")
         if not isinstance(self.lo_settings, LoSensingSettings):
             raise TypeError("lo_settings must be LoSensingSettings")
+        if self.cases is not None:
+            cases = tuple(self.cases)
+            if not cases or not all(isinstance(case, FullPsfCase) for case in cases):
+                raise ValueError("cases must contain one or more FullPsfCase records")
+            if self.exposures is not None:
+                raise ValueError("Set exposures on each batch case")
+            object.__setattr__(self, "cases", cases)
         if self.exposures is not None:
-            exposures = _quantity(self.exposures, u.s, "exposures", 1)
-            if not len(exposures) or np.any(exposures.value <= 0):
-                raise ValueError(
-                    "exposures must be a nonempty vector of positive durations"
-                )
-            object.__setattr__(self, "exposures", exposures)
+            object.__setattr__(self, "exposures", _positive_axis(self.exposures, u.s, "exposures"))
+
+
+def _case_from_config(request, *, fitted):
+    config = request.config
+    science = config.science_sources
+    if science is None or science.directions is None:
+        raise ValueError("Full PSF prediction requires science field directions")
+    if science.wavelengths is None or len(science.wavelengths) != 1:
+        raise ValueError("Full PSF prediction requires one science wavelength")
+
+    asterism = config.ngs
+    if fitted:
+        asterism = config.low_order_sources
+        if asterism is None or asterism.directions is None or asterism.magnitudes is None:
+            raise ValueError("Supplied LO inputs require guide positions and magnitudes")
+    elif not asterism:
+        raise ValueError("LO prediction requires at least one resolved NGS")
+    return FullPsfCase(
+        asterism=asterism,
+        science_positions=science.directions,
+        wavelengths=science.wavelengths,
+        exposures=request.exposures,
+    )
 
 
 @dataclass(frozen=True, kw_only=True, eq=False)
@@ -153,210 +239,77 @@ class FullPsfModel:
         inputs: FullPsfInputs | None = None,
         requested_outputs: tuple[FullPsfOutput, ...] = (),
         include_uncertainty: bool = False,
-    ) -> FullPsfPrediction:
-        """Return field PSFs in request order with optional metric uncertainty.
+        max_buffer_bytes: int | None = None,
+    ) -> FullPsfPrediction | tuple[tuple[FullPsfPrediction, ...], ...]:
+        """Return science images and optional sampling uncertainty.
+
+        With cases supplied, return a tuple in case order containing a tuple
+        of field predictions in wavelength order. Each field prediction uses
+        the case's science position order. Metric variances and coefficients
+        use (exposure, science position) order. Without cases, schedule the
+        configured observation as one case and return its field prediction.
 
         Set `include_uncertainty=True` and supply exposure durations to return
         metric variances and sampling coefficients. Exposures use the shared
-        native HO and LO frame cadence. Both paths return the same PSFs.
-        Each call prepares one science wavelength and one asterism for the
-        requested positions and releases its preparation on return.
-        Supply either input lookup independently. The fitted LO lookup uses
-        guide positions and magnitudes from the configured low-order sources.
-        Use `requested_outputs` to retain selected science HO and LO products.
+        native HO and LO frame cadence. Requesting uncertainty preserves
+        the mean PSFs. Each call releases its preparation on return.
+        Supply the science HO lookup independently of the LO input source.
+        For a configured observation the science lookup receives the original
+        field positions in order, including repeats. Fitted LO takes guide
+        directions and magnitudes from the configured low-order sources or
+        from each explicit case's asterism. Use `requested_outputs` to retain
+        selected science HO and LO products.
+
+        Explicit batches default to a 4 GB buffer budget. Set a positive
+        integer `max_buffer_bytes` to override it or to check a configured
+        observation. The estimate covers major execution arrays and results.
+        If the request exceeds the budget, raise `MemoryError` with the
+        estimated bytes and limit before prediction. Allow headroom for loaded
+        products, provider-sized inputs and numeric library overhead.
         """
         if not isinstance(request, FullPsfRequest):
             raise TypeError("request must be a FullPsfRequest")
         if type(include_uncertainty) is not bool:
             raise TypeError("include_uncertainty must be a boolean")
+        if max_buffer_bytes is not None:
+            if type(max_buffer_bytes) is not int:
+                raise TypeError("max_buffer_bytes must be an integer")
+            if max_buffer_bytes <= 0:
+                raise ValueError("max_buffer_bytes must be positive")
         if inputs is None:
             inputs = FullPsfInputs()
         elif not isinstance(inputs, FullPsfInputs):
             raise TypeError("inputs must be a FullPsfInputs")
         if any(not isinstance(output, FullPsfOutput) for output in requested_outputs):
             raise TypeError("requested_outputs must contain FullPsfOutput values")
-        exposures = None
-        if include_uncertainty:
-            if request.exposures is None:
-                raise ValueError("Sampling uncertainty requires exposures")
-            exposures = self._exposure_frames(request)
-            if self.model == "full":
-                from .ho._reduced import has_directional_modal_correction
+        from ._full_psf_batch import predict_batch
 
-                has_directional_modal_correction(request.config)
-        config = request.config
-        if config.tilt_removal != "pupil_fit":
-            raise ValueError("Full PSF prediction requires pupil-fit HO tilt removal")
-        if include_uncertainty and config.detector_origin != "geometric":
-            raise ValueError(
-                "Sampling uncertainty requires a geometrically centred PSF"
-            )
-        if self.model == "reduced":
-            return self._predict_reduced(request, inputs, requested_outputs, exposures)
-        return self._predict_full(request, inputs, requested_outputs, exposures)
+        cases = request.cases
+        single_observation = cases is None
+        if cases is None:
+            case = _case_from_config(request, fitted=inputs.lo is not None)
+            cases = (case,)
+        elif max_buffer_bytes is None:
+            max_buffer_bytes = _DEFAULT_BATCH_BUFFER_BYTES
 
-    def _predict_reduced(self, request, inputs, requested_outputs, exposures):
-        config = request.config
-        ho = HoPsfModel(model="reduced", backend=self.backend, precision=self.precision)
-        ho_request = HoPsfRequest(config=config)
-        ho_outputs = (_HoOutput.REDUCED_FIELDS,) if exposures is not None else ()
-        ho_prediction, prepared, fields = ho._predict(
-            ho_request, provider=inputs.science_ho, requested_outputs=ho_outputs
+        predictions = predict_batch(
+            self,
+            config=request.config,
+            lo_settings=request.lo_settings,
+            cases=cases,
+            inputs=inputs,
+            requested_outputs=requested_outputs,
+            include_uncertainty=include_uncertainty,
+            preserve_science_rows=single_observation and inputs.science_ho is not None,
+            max_buffer_bytes=max_buffer_bytes,
         )
-        del ho, ho_request
-
-        lo = LoBlurModel(model="reduced", backend=self.backend, precision=self.precision)
-        lo_request = LoBlurRequest(
-            config=config,
-            settings=request.lo_settings,
-            ngs_ho=inputs.ngs_ho,
-            error_breakdown=FullPsfOutput.ERROR_BREAKDOWN in requested_outputs,
-            sensing_diagnostics=FullPsfOutput.LO_DIAGNOSTICS in requested_outputs,
-        )
-        sampling_outputs = (_LoOutput.SAMPLING_INPUTS,) if exposures is not None else ()
-        lo_prediction, lo_inputs = lo._predict(
-            lo_request, provider=inputs.lo, requested_outputs=sampling_outputs
-        )
-        del lo, lo_request
-
-        psfs = self._convolve(ho_prediction, lo_prediction)
-        positions = ho_prediction.positions
-        metadata = ho_prediction.metadata
-        full_flux = ho_prediction.full_flux
-        selected_outputs = self._select_outputs(
-            ho_prediction, lo_prediction, requested_outputs
-        )
-        uncertainty = None
-        if exposures is not None:
-            noiseless = lo_prediction.residual_covariance.noiseless
-            del ho_prediction, lo_prediction
-            from ._joint_sampling import SamplingUncertaintyModel
-
-            sampling = SamplingUncertaintyModel(
-                model="reduced", backend=self.backend, precision=self.precision
-            )
-            uncertainty = sampling.predict(
-                request,
-                psfs,
-                positions=positions,
-                metadata=metadata,
-                full_flux=full_flux,
-                prepared=prepared,
-                fields=fields,
-                lo=lo_inputs,
-                noiseless=noiseless,
-                exposures=exposures,
-            )
-            del sampling
-
-        return FullPsfPrediction(
-            positions=positions,
-            psfs=psfs,
-            metadata=metadata,
-            full_flux=full_flux,
-            uncertainty=uncertainty,
-            **selected_outputs,
-        )
-
-    def _predict_full(self, request, inputs, requested_outputs, exposures):
-        config = request.config
-        ho = HoPsfModel(model="full", backend=self.backend, precision=self.precision)
-        ho_request = HoPsfRequest(config=config)
-        ho_prediction, _, _ = ho._predict(ho_request, provider=inputs.science_ho)
-        del ho, ho_request
-
-        lo = LoBlurModel(model="full", backend=self.backend, precision=self.precision)
-        lo_request = LoBlurRequest(
-            config=config,
-            settings=request.lo_settings,
-            ngs_ho=inputs.ngs_ho,
-            error_breakdown=FullPsfOutput.ERROR_BREAKDOWN in requested_outputs,
-            sensing_diagnostics=FullPsfOutput.LO_DIAGNOSTICS in requested_outputs,
-        )
-        sampling_outputs = (_LoOutput.SAMPLING_INPUTS,) if exposures is not None else ()
-        lo_prediction, lo_inputs = lo._predict(
-            lo_request, provider=inputs.lo, requested_outputs=sampling_outputs
-        )
-        del lo, lo_request
-
-        psfs = self._convolve(ho_prediction, lo_prediction)
-        positions = ho_prediction.positions
-        metadata = ho_prediction.metadata
-        full_flux = ho_prediction.full_flux
-        selected_outputs = self._select_outputs(
-            ho_prediction, lo_prediction, requested_outputs
-        )
-        uncertainty = None
-        if exposures is not None:
-            noiseless = lo_prediction.residual_covariance.noiseless
-            del ho_prediction, lo_prediction
-            from ._joint_sampling import SamplingUncertaintyModel
-
-            sampling = SamplingUncertaintyModel(
-                model="full", backend=self.backend, precision=self.precision
-            )
-            uncertainty = sampling.predict(
-                request,
-                psfs,
-                positions=positions,
-                metadata=metadata,
-                full_flux=full_flux,
-                lo=lo_inputs,
-                noiseless=noiseless,
-                exposures=exposures,
-            )
-            del sampling
-
-        return FullPsfPrediction(
-            positions=positions,
-            psfs=psfs,
-            metadata=metadata,
-            full_flux=full_flux,
-            uncertainty=uncertainty,
-            **selected_outputs,
-        )
-
-    def _convolve(self, ho_prediction, lo_prediction):
-        psfs = self.apply_blur(
-            ho_psfs=ho_prediction.psfs,
-            pixel_scale=ho_prediction.metadata.pixel_scale,
-            displacement_distribution=lo_prediction.displacement_distribution,
-        )
-        psfs.setflags(write=False)
-        return psfs
+        if single_observation:
+            return predictions[0][0]
+        return predictions
 
     @staticmethod
-    def _select_outputs(ho_prediction, lo_prediction, requested_outputs):
-        distribution = lo_prediction.displacement_distribution
-        return {
-            "science_ho": ho_prediction
-            if FullPsfOutput.SCIENCE_HO in requested_outputs
-            else None,
-            "displacement_distribution": (
-                distribution
-                if FullPsfOutput.DISPLACEMENT in requested_outputs
-                else None
-            ),
-            "lo_covariance": (
-                distribution.covariance
-                if FullPsfOutput.LO_COVARIANCE in requested_outputs
-                else None
-            ),
-            "lo_diagnostics": (
-                lo_prediction
-                if FullPsfOutput.LO_DIAGNOSTICS in requested_outputs
-                else None
-            ),
-            "error_breakdown": (
-                lo_prediction.error_breakdown
-                if FullPsfOutput.ERROR_BREAKDOWN in requested_outputs
-                else None
-            ),
-        }
-
-    @staticmethod
-    def _exposure_frames(request):
-        ho, lo = request.config.high_order_loop, request.config.low_order_loop
+    def _exposure_frames(config, exposures):
+        ho, lo = config.high_order_loop, config.low_order_loop
         if (
             ho is None
             or lo is None
@@ -367,11 +320,11 @@ class FullPsfModel:
         dt = lo.frame_interval.to_value(u.s)
         if ho.frame_interval.to_value(u.s) != dt:
             raise ValueError("Sampling requires matching native HO and LO frame times")
-        maximum = float(request.exposures.value.max())
-        request.config.sampling_uncertainty_model._science_nodes(maximum)
-        frames = np.rint(request.exposures.value / dt).astype(int)
+        maximum = float(exposures.value.max())
+        config.sampling_uncertainty_model._science_nodes(maximum)
+        frames = np.rint(exposures.value / dt).astype(int)
         if np.any(frames < 1) or not np.allclose(
-            frames * dt, request.exposures.value, rtol=0, atol=1e-12
+            frames * dt, exposures.value, rtol=0, atol=1e-12
         ):
             raise ValueError(
                 "Sampling requires a positive number of whole native frames"
@@ -443,23 +396,30 @@ def _apply_displacement_mixture(
 def _apply_centroid_error_blur(psfs, distribution, pixel_scale):
     """Multiply the covariance-matched noise and noiseless Gaussian OTFs."""
     side = 2 * psfs.shape[-1]
-    pixel = float(_quantity(pixel_scale, u.mas, "pixel_scale", 0).value)
+    noise_otf = _centroid_noise_otf(distribution, pixel_scale, side)
+    _apply_centroid_error_otf(psfs, distribution.noiseless_covariance, pixel_scale, noise_otf)
+
+
+def _centroid_noise_otf(distribution, pixel_scale, side):
     if isinstance(distribution, FourierCentroidErrorDistribution):
-        noise_otf = distribution.noise_otf(side=side, pixel_scale=pixel_scale)
-    else:
-        noise_otf, _ = covariance_matched_displacement_otfs(
-            distribution.noise_displacements.to_value(u.mas),
-            distribution.noise_covariance.to_value(u.mas**2),
-            pixel,
-            side,
-        )
-    otfs = np.stack(
-        [
-            image_plane_gaussian_otf(
-                covariance / pixel**2, (side, side), dtype=psfs.dtype
-            )
-            * noise_otf
-            for covariance in distribution.noiseless_covariance.to_value(u.mas**2)
-        ]
+        return distribution.noise_otf(side=side, pixel_scale=pixel_scale)
+    pixel = float(_quantity(pixel_scale, u.mas, "pixel_scale", 0).value)
+    noise_otf, _ = covariance_matched_displacement_otfs(
+        distribution.noise_displacements.to_value(u.mas),
+        distribution.noise_covariance.to_value(u.mas**2),
+        pixel,
+        side,
     )
-    apply_finite_fov_otfs(psfs, otfs)
+    return noise_otf
+
+
+def _apply_centroid_error_otf(psfs, noiseless_covariance, pixel_scale, noise_otf):
+    pixel = float(_quantity(pixel_scale, u.mas, "pixel_scale", 0).value)
+    covariances = np.asarray(noiseless_covariance.to_value(u.mas**2), dtype=np.float64)
+    if len(covariances) != len(psfs):
+        raise ValueError("There must be one noiseless covariance per PSF.")
+    for index, covariance in enumerate(covariances):
+        otf = image_plane_gaussian_otf(
+            covariance / pixel**2, noise_otf.shape, dtype=psfs.dtype
+        )
+        apply_finite_fov_otfs(psfs[index : index + 1], (otf * noise_otf)[None])

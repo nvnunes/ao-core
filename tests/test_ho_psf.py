@@ -145,6 +145,306 @@ def corrected_config(config, monkeypatch):
     )
 
 
+def test_full_ho_ignores_azimuth_at_field_centre(corrected_config):
+    model = HoPsfModel(model="full")
+
+    def predict(azimuth):
+        sources = SourceConfig(
+            zenith=[0, 10] * u.arcsec,
+            azimuth=[azimuth, 45] * u.deg,
+            wavelengths=corrected_config.science_sources.wavelengths,
+        )
+        configuration = replace(corrected_config, science_sources=sources)
+        return model.predict(HoPsfRequest(config=configuration)).psfs
+
+    np.testing.assert_array_equal(predict(0), predict(123))
+
+
+@pytest.fixture
+def calculated_guide_config(corrected_config):
+    from ao_core.models.config import NaturalGuideStar
+    from ao_core.models.uncertainty import SamplingSettings
+
+    return replace(
+        corrected_config,
+        detector_origin="geometric",
+        pupil=Pupil(amplitude=np.ones((32, 32)), pitch=(4 / 32) * u.m),
+        atmosphere=replace(corrected_config.atmosphere, wind_speeds=[40] * u.m / u.s),
+        high_order_sources=replace(
+            corrected_config.high_order_sources,
+            directions=[[-30, 0], [0, -30], [30, 0], [0, 30]] * u.arcsec,
+        ),
+        low_order_sources=SourceConfig(wavelengths=[710] * u.nm),
+        low_order_detector=DetectorConfig(
+            pixel_scale=(710e-9 / 8) * u.rad / u.pix,
+            field_of_view=5 * u.pix,
+            read_noise=0.5 * u.electron,
+            threshold=0 * u.electron,
+        ),
+        low_order_loop=LoopConfig(gain=0.3 * u.one, frame_rate=500 * u.Hz, delay_frames=2),
+        ngs=(NaturalGuideStar(position=[6, -8] * u.arcsec, flux=10000 * u.photon / u.s),),
+        sampling_uncertainty_model=SamplingSettings(
+            zernike_radial_order=5,
+            modal_pupil_samples=16,
+            science_pupil_samples=16,
+            science_min_radial_nodes=24,
+            science_min_angular_nodes=32,
+        ),
+    )
+
+
+
+def test_calculated_guide_sampling_is_independent_of_science_optics(calculated_guide_config):
+    from ao_core.models.lo import LoBlurModel, LoBlurRequest
+
+    config = calculated_guide_config
+    other = replace(
+        config,
+        science_sources=replace(config.science_sources, wavelengths=None),
+        science_detector=None,
+    )
+    first = LoBlurModel(model="reduced").predict(LoBlurRequest(config=config))
+    second = LoBlurModel(model="reduced").predict(LoBlurRequest(config=other))
+
+    np.testing.assert_array_equal(first.control.sensing_gains, second.control.sensing_gains)
+    np.testing.assert_array_equal(
+        first.displacement_distribution.covariance,
+        second.displacement_distribution.covariance,
+    )
+
+
+@pytest.mark.parametrize(
+    ("supplied_science", "noise_model"),
+    [(False, "gaussian"), (True, "gaussian"), (False, "sampled"), (False, "fourier")],
+)
+def test_full_psf_batch_reuses_calculated_asterism_and_orders_axes(
+    calculated_guide_config, monkeypatch, supplied_science, noise_model,
+):
+    import weakref
+
+    from ao_core.models import (
+        FullPsfCase,
+        FullPsfInputs,
+        FullPsfModel,
+        FullPsfOutput,
+        FullPsfRequest,
+        _full_psf_batch,
+    )
+    from ao_core.models.ho import _reduced
+    from ao_core.models.lo import LoBlurModel, LoSensingSettings
+    from ao_core.models.lo import _blur as lo_blur
+
+    monkeypatch.setattr(lo_blur, "_ONE_NGS_NOISE_FRAMES", 4096)
+    monkeypatch.setattr(lo_blur, "_CENTROID_FFT_SIDE", 256)
+    lo_settings = LoSensingSettings(noise_model=noise_model)
+
+    config = calculated_guide_config
+    positions = config.science_sources.directions
+    first = FullPsfCase(
+        asterism=config.ngs, science_positions=positions[[1, 0]],
+        wavelengths=[1.2, 1.6] * u.um, exposures=[0.004, 0.002] * u.s,
+    )
+    second = FullPsfCase(
+        asterism=config.ngs, science_positions=positions[[2, 0, 0]],
+        wavelengths=[1.6, 1.6] * u.um, exposures=[0.002, 0.002] * u.s,
+    )
+    model = FullPsfModel(model="reduced")
+    outputs = (FullPsfOutput.LO_COVARIANCE, FullPsfOutput.SCIENCE_HO)
+    original = LoBlurModel.solve_control
+    solves = []
+    science_lookups = []
+    ho = HoPsfModel(model="reduced")
+
+    def science_lookup(*, wavelength, science_positions):
+        science_lookups.append((wavelength, science_positions))
+        sources = replace(
+            config.science_sources,
+            directions=science_positions,
+            wavelengths=wavelength[None],
+        )
+        image = ho.predict(HoPsfRequest(config=replace(config, science_sources=sources)))
+        row_wavelengths = wavelength * (1 + science_positions[:, 0].to_value(u.arcsec) * 1e-10)
+        metadata = replace(image.metadata, wavelength=row_wavelengths)
+        return replace(image, metadata=metadata)
+
+    inputs = FullPsfInputs(science_ho=science_lookup if supplied_science else None)
+
+    def solve_control(**kwargs):
+        solves.append(kwargs["sensing_gains"])
+        return original(**kwargs)
+
+    blur_preparations = []
+    prepare_blur = _full_psf_batch._prepare_science_blur
+
+    def record_blur(model, pixel_scale, image_shape, lo, retained):
+        blur_preparations.append(image_shape)
+        return prepare_blur(model, pixel_scale, image_shape, lo, retained)
+
+    previous_field = None
+    fields = []
+    field = _reduced._PreparedReduced.field
+
+    def track_field(self, xy, **kwargs):
+        nonlocal previous_field
+        assert previous_field is None or previous_field() is None
+        result = field(self, xy, **kwargs)
+        previous_field = weakref.ref(result.coherence)
+        fields.append(tuple(xy))
+        return result
+
+    lo_responses = []
+    prepare_lo_response = _full_psf_batch._LoResponse
+
+    def record_lo_response(*args):
+        lo_response = prepare_lo_response(*args)
+        lo_responses.append(lo_response)
+        return lo_response
+
+    monkeypatch.setattr(_full_psf_batch, "_prepare_science_blur", record_blur)
+    monkeypatch.setattr(_reduced._PreparedReduced, "field", track_field)
+    monkeypatch.setattr(_full_psf_batch, "_LoResponse", record_lo_response)
+    monkeypatch.setattr(LoBlurModel, "solve_control", staticmethod(solve_control))
+    results = model.predict(
+        FullPsfRequest(config=config, cases=(first, second), lo_settings=lo_settings),
+        inputs=inputs, requested_outputs=outputs, include_uncertainty=True,
+    )
+    assert len(solves) == 1
+    assert results[1][0] is results[1][1]
+    assert len(blur_preparations) == 2
+    assert len(fields) == 6 + (5 if supplied_science else 0)  # guide, science and provider fields
+    assert previous_field() is None
+    assert len(lo_responses) == 2
+    if supplied_science:
+        assert len(science_lookups) == 2
+        first_wave, first_positions = science_lookups[0]
+        second_wave, second_positions = science_lookups[1]
+        assert first_wave == first.wavelengths[0]
+        assert second_wave == first.wavelengths[1]
+        np.testing.assert_array_equal(first_positions, positions[[1, 0]])
+        np.testing.assert_array_equal(second_positions, positions[[1, 0, 2]])
+
+    for case, predictions in zip((first, second), results, strict=True):
+        for wavelength, actual in zip(case.wavelengths, predictions, strict=True):
+            expected = model.predict(
+                FullPsfRequest(
+                    config=replace(
+                        config, science_sources=replace(
+                            config.science_sources, directions=case.science_positions,
+                            wavelengths=wavelength[None],
+                        ),
+                    ),
+                    exposures=case.exposures,
+                    lo_settings=lo_settings,
+                ),
+                inputs=inputs, requested_outputs=outputs, include_uncertainty=True,
+            )
+            np.testing.assert_array_equal(actual.positions, case.science_positions)
+            np.testing.assert_array_equal(actual.metadata.wavelength, expected.metadata.wavelength)
+            assert actual.full_flux == expected.full_flux
+            np.testing.assert_allclose(actual.psfs, expected.psfs, atol=1e-6, rtol=1e-10)
+            np.testing.assert_allclose(actual.lo_covariance, expected.lo_covariance, atol=1e-10)
+            np.testing.assert_array_equal(actual.science_ho.psfs, expected.science_ho.psfs)
+            for name, metric in expected.uncertainty.metrics.items():
+                computed = actual.uncertainty.metrics[name]
+                np.testing.assert_allclose(computed.mean, metric.mean, rtol=1e-10)
+                np.testing.assert_allclose(computed.variance, metric.variance, rtol=1e-9)
+
+
+
+def test_single_science_lookup_preserves_repeated_rows_and_float32_pixel_scale(
+    calculated_guide_config,
+):
+    from ao_core.models import (
+        FullPsfInputs,
+        FullPsfModel,
+        FullPsfOutput,
+        FullPsfRequest,
+    )
+    from ao_core.models.ho import HoPsfPrediction
+    from ao_core.stats import PsfMetadata
+
+    config = calculated_guide_config
+    positions = config.science_sources.directions[[0, 1, 2, 0, 1]]
+    config = replace(config, science_sources=replace(config.science_sources, directions=positions))
+    images = np.zeros((len(positions), 16, 16), dtype=np.float32)
+    images[:, 8, 8] = np.arange(1, len(positions) + 1, dtype=np.float32)
+    scale = 0.01002 * u.arcsec
+    calls = []
+
+    def science_lookup(*, wavelength, science_positions):
+        calls.append(science_positions)
+        return HoPsfPrediction(
+            positions=science_positions,
+            psfs=images,
+            metadata=PsfMetadata(
+                wavelength=wavelength,
+                pixel_scale=scale,
+                tel_diameter=config.telescope.diameter,
+                tel_pupil=config.pupil.amplitude * u.one,
+            ),
+            full_flux=7.0,
+        )
+
+    model = FullPsfModel(model="reduced", precision="float32")
+    result = model.predict(
+        FullPsfRequest(config=config),
+        inputs=FullPsfInputs(science_ho=science_lookup),
+        requested_outputs=(FullPsfOutput.SCIENCE_HO, FullPsfOutput.DISPLACEMENT),
+    )
+    assert len(calls) == 1
+    np.testing.assert_array_equal(calls[0], positions)
+    np.testing.assert_array_equal(result.positions, positions)
+    np.testing.assert_array_equal(result.science_ho.psfs, images)
+    assert result.full_flux == 7.0
+    expected = model.apply_blur(
+        ho_psfs=images, pixel_scale=scale,
+        displacement_distribution=result.displacement_distribution,
+    )
+    np.testing.assert_array_equal(result.psfs, expected)
+
+
+def test_calculated_guide_psf_excludes_science_ncpa(calculated_guide_config):
+    from ao_core.models import FullPsfModel, FullPsfOutput, FullPsfRequest
+
+    config = replace(
+        calculated_guide_config,
+        static_opd_sampling="original_map",
+        low_order_detector=replace(
+            calculated_guide_config.low_order_detector, field_of_view=11 * u.pix
+        ),
+    )
+    y, x = np.indices(config.pupil.amplitude.shape) - 15.5
+    common_opd = (0.2 * (x**2 + y**2)) * u.nm
+    science_ncpa = (0.8 * x * y) * u.nm
+    common_pupil = replace(config.pupil, static_opd=common_opd)
+    with_ncpa = replace(config, pupil=replace(common_pupil, science_ncpa=science_ncpa))
+    common = replace(config, pupil=common_pupil)
+
+    model = FullPsfModel(model="reduced")
+    outputs = (
+        FullPsfOutput.SCIENCE_HO,
+        FullPsfOutput.LO_DIAGNOSTICS,
+        FullPsfOutput.LO_COVARIANCE,
+    )
+    original = model.predict(FullPsfRequest(config=common), requested_outputs=outputs)
+    perturbed = model.predict(FullPsfRequest(config=with_ncpa), requested_outputs=outputs)
+    flat = model.predict(FullPsfRequest(config=config), requested_outputs=outputs)
+
+    assert not np.allclose(original.science_ho.psfs, perturbed.science_ho.psfs)
+    for before, after in zip(
+        original.lo_diagnostics.sensing.psfs, perturbed.lo_diagnostics.sensing.psfs, strict=True
+    ):
+        np.testing.assert_array_equal(before, after)
+    np.testing.assert_array_equal(
+        original.lo_diagnostics.sensing.gains, perturbed.lo_diagnostics.sensing.gains
+    )
+    np.testing.assert_array_equal(original.lo_covariance, perturbed.lo_covariance)
+    assert not np.allclose(
+        original.lo_diagnostics.sensing.psfs[0], flat.lo_diagnostics.sensing.psfs[0]
+    )
+    assert not np.allclose(original.science_ho.psfs, flat.science_ho.psfs)
+
+
 def test_reduced_prediction_with_and_without_directional_correction(corrected_config):
     from ao_core.models.uncertainty import SamplingSettings
 
@@ -184,14 +484,10 @@ def test_reduced_prediction_with_and_without_directional_correction(corrected_co
         np.testing.assert_array_equal(science_positions, directional.positions)
         return directional
 
-    prediction, prepared, fields = predictor._predict(
-        HoPsfRequest(config=config),
-        provider=supply_science,
-        requested_outputs=(_model._HoOutput.REDUCED_FIELDS,),
+    prediction = predictor._predict(
+        HoPsfRequest(config=config), provider=supply_science
     )
     assert prediction is directional
-    assert prepared is not None
-    assert len(fields) == len(directional.positions)
 
 
 @pytest.mark.parametrize(
@@ -1126,3 +1422,60 @@ def test_decode_rejects_explicit_unsupported_physics(tmp_path, section, key, val
         match=key if key != "NoiseVariance" else "injected HO noise",
     ):
         load_ao_configuration(ini, decode=decode_ho_psf)
+
+
+def test_buffer_preflight_accepts_resampled_diffraction(config):
+    from unittest.mock import Mock
+
+    from ao_core.models import FullPsfCase, FullPsfInputs, FullPsfModel
+    from ao_core.models._batch_memory import BatchBufferPlan
+    from ao_core.models._full_psf_batch import _schedule_cases
+    from ao_core.models.lo import LoInputProvider, LoSensingSettings
+
+    config = replace(
+        config,
+        static_opd_sampling="original_map",
+        science_detector=replace(config.science_detector, pixel_scale=1.013e-7 * u.rad / u.pix),
+    )
+    case = FullPsfCase(
+        asterism=SourceConfig(directions=[[1, 2]] * u.arcsec, magnitudes=[12] * u.mag),
+        science_positions=config.science_sources.directions,
+        wavelengths=config.science_sources.wavelengths,
+    )
+    provider = Mock(spec=LoInputProvider, noise_model="gaussian")
+    plan = BatchBufferPlan(
+        FullPsfModel(), config, LoSensingSettings(), FullPsfInputs(lo=provider),
+        (), {}, None, None,
+    )
+    batch = _schedule_cases((case,), fitted=True, preserve_science_rows=False)
+    peak = plan.peak_bytes(batch)
+    prediction = HoPsfModel().predict(HoPsfRequest(config=config))
+    assert peak >= np.asarray(prediction.psfs).nbytes
+
+
+@pytest.mark.parametrize("variant", ["reduced", "full"])
+def test_buffer_plan_uses_the_sampled_pupil_mask(calculated_guide_config, variant):
+    from ao_core.models import FullPsfInputs, FullPsfModel
+    from ao_core.models._batch_memory import BatchBufferPlan
+    from ao_core.models._pupil_sampling import PupilSampling
+    from ao_core.models.ho._reduced import prepare_reduced
+    from ao_core.models.lo import LoSensingSettings
+
+    config = calculated_guide_config
+    amplitude = config.pupil.amplitude.copy()
+    amplitude[:5] = 0
+    amplitude[12:20, 12:20] = 0
+    config = replace(config, pupil=replace(config.pupil, amplitude=amplitude))
+    wave = config.science_sources.wavelengths[0].to_value(u.m)
+    full = variant == "full"
+    grid = (0.002, 0.002, 1) if full else None
+    plan = BatchBufferPlan(
+        FullPsfModel(model=variant), config, LoSensingSettings(), FullPsfInputs(),
+        (), {0.002: 1}, grid, 0.002,
+    )
+    if full:
+        optics = PupilSampling(config, wave, *grid).optics
+    else:
+        optics = prepare_reduced(config, None, wave, None).optics
+    _, point_count, _, _ = plan._modal_layout(full=full)
+    assert point_count == len(optics.pupil.coordinates) < optics.science_side**2

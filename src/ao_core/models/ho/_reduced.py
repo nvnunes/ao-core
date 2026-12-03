@@ -34,6 +34,13 @@ def has_directional_modal_correction(config):
     return directional
 
 
+def _reduced_sampling_nodes(settings):
+    return (
+        settings.reduced_radial_nodes or settings.science_min_radial_nodes,
+        settings.reduced_angular_nodes or settings.science_min_angular_nodes,
+    )
+
+
 def prepare_reduced(config, period, wavelength, image_side):
     """Form a tilt-selectable HO image from the same reduced modal response."""
     if config.static_opd_sampling == "resampled":
@@ -50,14 +57,11 @@ def prepare_reduced(config, period, wavelength, image_side):
     projected = project_modal_geometry(config)
     atmosphere = projected.atmosphere
     settings = config.sampling_uncertainty_model
-    radial, angular = (
-        settings.reduced_radial_nodes or settings.science_min_radial_nodes,
-        settings.reduced_angular_nodes or settings.science_min_angular_nodes,
-    )
+    radial, angular = _reduced_sampling_nodes(settings)
     diameter = config.telescope.diameter.to_value(u.m)
     inputs = (
         pupil.amplitude,
-        pupil.static_opd.to_value(u.nm),
+        pupil.science_path_opd.to_value(u.nm),
         pupil.span.to_value(u.m),
         diameter,
         wavelength,
@@ -135,28 +139,33 @@ class _PreparedReduced:
         coherence = optics._coherence(structure, device=backend, dtype=dtype)
         return _ReducedField(xy, reconstructors, coherence)
 
-    def predict(self, config, image_side, *, backend, precision, retain_fields=False):
-        """Render field images and optionally retain their evaluated HO responses."""
+    @property
+    def full_flux(self):
+        return self.side**2 * self.optics.flux
+
+    def render(self, field, image_side):
+        """Render a detector image from a prepared science point."""
         side, optics = self.side, self.optics
-        full_flux = side**2 * optics.flux
+        origin = self.config.detector_origin
+        lags = optics.optical_lags(field.coherence)
+        if side == optics.size and origin == "fft":
+            start = (side - image_side) // 2
+            image = np.fft.fftshift(optics.native_image(lags))
+            image = (
+                image[start : start + image_side, start : start + image_side]
+                * self.full_flux
+            )
+        else:
+            image = _original_detector_image(lags, side, image_side, origin)
+        validate_detector_intensity(image, self.full_flux)
+        return image
+
+    def predict(self, positions, image_side, *, backend, precision):
+        """Render a science field with one coherence matrix at a time."""
         dtype = np.dtype(precision)
-        images, fields = [], []
-        for xy in config.science_sources.directions.to_value(u.arcsec):
+        images = []
+        for xy in positions.to_value(u.arcsec):
             field = self.field(xy, backend=backend, dtype=dtype)
-            lags = optics.optical_lags(field.coherence)
-            if side == optics.size and config.detector_origin == "fft":
-                start = (side - image_side) // 2
-                image = np.fft.fftshift(optics.native_image(lags))
-                image = (
-                    image[start : start + image_side, start : start + image_side]
-                    * full_flux
-                )
-            else:
-                image = _original_detector_image(
-                    lags, side, image_side, config.detector_origin
-                )
-            validate_detector_intensity(image, full_flux)
-            images.append(image)
-            if retain_fields:
-                fields.append(field)
-        return np.stack(images), full_flux, fields
+            images.append(self.render(field, image_side))
+            del field
+        return np.stack(images), self.full_flux

@@ -459,7 +459,7 @@ def full_single_frame_on_grid(
     dt = float(1 / frame_rate)
     physical = make_pupil(
         config.pupil.amplitude,
-        config.pupil.static_opd.to_value(u.nm),
+        config.pupil.science_path_opd.to_value(u.nm),
         float(config.pupil.span.to_value(u.m)),
         float(config.telescope.diameter.to_value(u.m)),
         wavelength_m,

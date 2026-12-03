@@ -343,9 +343,9 @@ def test_original_map_matches_nonstationary_pairs_when_the_grid_resolves_it(
     )
 
 
-def test_science_azimuths_preserve_polar_direction_at_field_centre():
+def test_science_azimuths_use_zero_at_field_centre():
     sources = SourceConfig(zenith=[0, 1, 0] * u.arcsec, azimuth=[90, 180, 15] * u.deg)
-    np.testing.assert_allclose(science_azimuths(sources), np.deg2rad([90, 180, 15]))
+    np.testing.assert_allclose(science_azimuths(sources), np.deg2rad([0, 180, 0]))
     cartesian = SourceConfig(directions=[[-0.0, 0.0], [0.0, -1.0]] * u.arcsec)
     np.testing.assert_allclose(science_azimuths(cartesian), [0, -np.pi / 2])
 

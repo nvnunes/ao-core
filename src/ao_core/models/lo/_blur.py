@@ -12,6 +12,7 @@ from astropy import units as u
 from numpy.typing import DTypeLike, NDArray
 
 from .._units import validate_float_dtype
+from ..cache import RamCache
 from ..control import (
     FixedGainIntegrator,
     TipTiltControl,
@@ -19,7 +20,7 @@ from ..control import (
     integrator_transition,
 )
 from ..ho import HoPsfConfiguration
-from ..ho._model import NgsHoLookup, _lookup_ngs_ho
+from ..ho._model import NgsHoLookup
 from ..reconstruction import lo_reconstructor
 from ..residual import (
     TiltCommandCovariances,
@@ -136,9 +137,11 @@ class LoBlurModel:
     backend: Literal["cpu", "mps"] = "cpu"
     precision: Literal["float64", "float32"] | None = None
     dtype: DTypeLike = None
-    _analytical: object = field(init=False, compare=False, repr=False, default=None)
+    cache: RamCache | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self):
+        if self.cache is not None and not isinstance(self.cache, RamCache):
+            raise TypeError("cache must be a RamCache")
         if self.model not in ("full", "reduced"):
             raise ValueError("LO blur model must be 'full' or 'reduced'")
         if self.backend not in ("cpu", "mps"):
@@ -157,8 +160,8 @@ class LoBlurModel:
         """Predict analytical LO displacement at the configured science directions.
 
         Reduced uses Gaussian displacement. Full samples centroid errors
-        through the solved feedback controller. A sequential predictor
-        retains the most recent resolved guide measurements and loop.
+        through the solved feedback controller. A supplied cache retains
+        compatible geometry and guide-star solutions.
         Calculated guide images use the pupil, sensing wavelength and LO
         detector to set their sampling.
         """
@@ -201,7 +204,7 @@ class LoBlurModel:
         from ._analytical import (
             _LoSamplingInputs,
             _prepare_lo_atmosphere_and_pupil,
-            _residual_coma_model,
+            prepare_residual_coma,
         )
         from ._optics import _COMA_ORDERS
 
@@ -212,10 +215,11 @@ class LoBlurModel:
         frame_rate = controller.dtype.type(config.low_order_loop.frame_rate.to_value(u.Hz))
         if controller.frame_rate.to_value(u.Hz) != frame_rate:
             raise ValueError("Sampling uncertainty requires the fitted LO controller frame rate")
-        atmosphere, pupil = _prepare_lo_atmosphere_and_pupil(config)
         sampling = _LoSamplingInputs(
             control=control,
-            coma=_residual_coma_model(config, controller, atmosphere, pupil),
+            coma=prepare_residual_coma(
+                config, controller, lambda: _prepare_lo_atmosphere_and_pupil(config), self.cache,
+            ),
             stars=guide.directions.to_value(u.arcsec),
             variances=fitted.sensing_variances,
             coma_responses=fitted.coma_responses,
@@ -244,38 +248,17 @@ class LoBlurModel:
         )
         return result, sampling
 
-    def _prepare_analytical(self, request, *, guide_model=None):
-        from ._analytical import _AnalyticalLoGeometry, _PreparedAnalyticalLo
+    def _prepare_analytical(self, request, *, geometry=None, guide_model=None):
+        from ._analytical import _PreparedAnalyticalLo
 
         config = request.config
-        if request.ngs_ho is not None:
-            config = _lookup_ngs_ho(config, request.ngs_ho)
         if config.science_sources is None or config.science_sources.directions is None:
             raise ValueError("LO blur requires science field directions")
-        state = self._analytical
-        settings = request.settings
-        if state is None or state.cache_key != _PreparedAnalyticalLo.key(
-            config, settings, request.sensing_diagnostics
-        ):
-            geometry = None if state is None else state.geometry
-            if geometry is not None and geometry.cache_key != _AnalyticalLoGeometry.key(
-                config, settings
-            ):
-                geometry = None
-            object.__setattr__(self, "_analytical", None)
-            del state
-            state = _PreparedAnalyticalLo(
-                config,
-                self.model,
-                self.backend,
-                self.precision,
-                geometry=geometry,
-                settings=settings,
-                diagnostics=request.sensing_diagnostics,
-                guide_model=guide_model,
-            )
-            object.__setattr__(self, "_analytical", state)
-        return state
+        return _PreparedAnalyticalLo(
+            config, self.model, self.backend, self.precision,
+            geometry=geometry, settings=request.settings, diagnostics=request.sensing_diagnostics,
+            guide_model=guide_model, ngs_ho=request.ngs_ho, cache=self.cache,
+        )
 
     def _analytical_blur_model(self, state):
         mode = state.settings.noise_model or (

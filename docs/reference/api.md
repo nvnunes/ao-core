@@ -232,3 +232,7 @@ See the [PSF measurement reference](stats.md) for the `ao_core.stats` API.
         - MeanPsf
         - SamplingSettings
         - UncertaintyMetricPrediction
+
+::: ao_core.models.RamCache
+
+::: ao_core.models.DiskCache

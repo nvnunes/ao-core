@@ -213,6 +213,120 @@ def test_calculated_guide_sampling_is_independent_of_science_optics(calculated_g
     )
 
 
+@pytest.mark.parametrize("use_cache", [False, True])
+def test_calculated_lo_requires_a_pupil(calculated_guide_config, use_cache):
+    from ao_core.models import RamCache
+    from ao_core.models.lo import LoBlurModel, LoBlurRequest
+
+    request = LoBlurRequest(config=replace(calculated_guide_config, pupil=None))
+    cache = RamCache() if use_cache else None
+    with pytest.raises(ValueError, match="LO temporal response requires an atmosphere, pupil"):
+        LoBlurModel(model="reduced", cache=cache).predict(request)
+
+
+@pytest.mark.parametrize("variant", ["reduced", "full"])
+def test_full_psf_reuses_preparation_across_calls(calculated_guide_config, monkeypatch, variant):
+    from ao_core.models import FullPsfCase, FullPsfModel, FullPsfRequest, RamCache
+    from ao_core.models.lo import LoBlurModel, LoSensingSettings
+
+    config = replace(
+        calculated_guide_config,
+        science_detector=replace(calculated_guide_config.science_detector, field_of_view=48 * u.pix),
+    )
+    positions = config.science_sources.directions
+    case = FullPsfCase(
+        asterism=config.ngs, science_positions=positions[[0]],
+        wavelengths=config.science_sources.wavelengths, exposures=[0.002] * u.s,
+    )
+    settings = LoSensingSettings(noise_model="gaussian")
+    request = FullPsfRequest(config=config, cases=(case,), lo_settings=settings)
+    actual_solve = LoBlurModel.solve_control
+    solves = []
+
+    def solve_control(**kwargs):
+        solves.append(None)
+        return actual_solve(**kwargs)
+
+    monkeypatch.setattr(LoBlurModel, "solve_control", staticmethod(solve_control))
+    reference = FullPsfModel(model=variant).predict(request, include_uncertainty=True)[0][0]
+    cache = RamCache()
+    cold = FullPsfModel(model=variant, cache=cache).predict(request, include_uncertainty=True)[0][0]
+    assert 0 < cache.size_bytes <= cache.max_bytes
+    before = cache.size_bytes
+    # Fresh model and fresh request records share by physical value.
+    warm = FullPsfModel(model=variant, cache=cache).predict(
+        replace(request, cases=(replace(case),)), include_uncertainty=True,
+    )[0][0]
+    assert len(solves) == 2
+    assert cache.size_bytes == before
+    for result in (cold, warm):
+        np.testing.assert_array_equal(result.psfs, reference.psfs)
+        for name, metric in result.uncertainty.metrics.items():
+            expected = reference.uncertainty.metrics[name]
+            np.testing.assert_array_equal(metric.mean, expected.mean)
+            np.testing.assert_array_equal(metric.variance, expected.variance)
+            np.testing.assert_array_equal(metric.coefficient, expected.coefficient)
+    changed = replace(case, asterism=(replace(config.ngs[0], flux=config.ngs[0].flux * 1.1),))
+    FullPsfModel(model=variant, cache=cache).predict(
+        replace(request, cases=(changed,)), include_uncertainty=False,
+    )
+    assert len(solves) == 3
+
+    if variant == "reduced":
+        sampling = config.sampling_uncertainty_model
+        changed_config = replace(
+            config, sampling_uncertainty_model=replace(
+                sampling,
+                reduced_radial_nodes=(sampling.reduced_radial_nodes or sampling.science_min_radial_nodes) + 2,
+            ),
+        )
+        changed_request = replace(request, config=changed_config)
+        changed = FullPsfModel(model=variant, cache=cache).predict(changed_request)[0][0]
+        assert len(solves) == 4
+        expected = FullPsfModel(model=variant).predict(changed_request)[0][0]
+        np.testing.assert_array_equal(changed.psfs, expected.psfs)
+
+
+@pytest.mark.parametrize("variant", ["reduced", "full"])
+def test_full_psf_reloads_preparation_from_disk(calculated_guide_config, monkeypatch, tmp_path, variant):
+    from ao_core.models import DiskCache, FullPsfCase, FullPsfModel, FullPsfRequest
+    from ao_core.models._pupil_sampling import PupilSampling
+    from ao_core.models.ho import _reduced
+    from ao_core.models.lo import LoSensingSettings, _analytical
+
+    base = calculated_guide_config
+    config = replace(base, science_detector=replace(base.science_detector, field_of_view=48 * u.pix))
+    case = FullPsfCase(
+        asterism=config.ngs, science_positions=config.science_sources.directions[[0]],
+        wavelengths=config.science_sources.wavelengths, exposures=[0.002] * u.s,
+    )
+    request = FullPsfRequest(
+        config=config, cases=(case,), lo_settings=LoSensingSettings(noise_model="gaussian"),
+    )
+    first = DiskCache(tmp_path, max_disk_bytes=2_000_000_000, max_bytes=0)
+    result = FullPsfModel(model=variant, cache=first).predict(request, include_uncertainty=True)[0][0]
+    assert first.size_bytes == 0
+    assert first.disk_size_bytes > 0
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("A disk hit should skip preparation")
+
+    monkeypatch.setattr(_analytical, "_prepare_analytical_geometry", unexpected)
+    monkeypatch.setattr(_analytical, "_solve_guides", unexpected)
+    if variant == "reduced":
+        monkeypatch.setattr(_reduced, "prepare_reduced", unexpected)
+    else:
+        monkeypatch.setattr(HoPsfModel, "_prepare_full", unexpected)
+        monkeypatch.setattr(PupilSampling, "prepare", unexpected)
+    reader = DiskCache(tmp_path, max_disk_bytes=2_000_000_000, max_bytes=0)
+    warm = FullPsfModel(model=variant, cache=reader).predict(request, include_uncertainty=True)[0][0]
+    np.testing.assert_array_equal(warm.psfs, result.psfs)
+    for name, metric in result.uncertainty.metrics.items():
+        np.testing.assert_array_equal(warm.uncertainty.metrics[name].mean, metric.mean)
+        np.testing.assert_array_equal(warm.uncertainty.metrics[name].variance, metric.variance)
+        np.testing.assert_array_equal(warm.uncertainty.metrics[name].coefficient, metric.coefficient)
+
+
 @pytest.mark.parametrize(
     ("supplied_science", "noise_model"),
     [(False, "gaussian"), (True, "gaussian"), (False, "sampled"), (False, "fourier")],

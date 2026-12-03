@@ -103,7 +103,7 @@ def prepare_reduced(config, period, wavelength, image_side):
         pupil_offsets=optics.pupil_offsets,
         ho_only=True,
     )
-    return _PreparedReduced(config, side, directional, correction, mean, optics)
+    return _PreparedReduced(config.detector_origin, side, directional, correction, mean, optics)
 
 
 @dataclass(frozen=True)
@@ -115,7 +115,7 @@ class _ReducedField:
 
 @dataclass(frozen=True)
 class _PreparedReduced:
-    config: object
+    detector_origin: str
     side: int | None
     directional: bool
     correction: ModalHoCorrection
@@ -146,7 +146,7 @@ class _PreparedReduced:
     def render(self, field, image_side):
         """Render a detector image from a prepared science point."""
         side, optics = self.side, self.optics
-        origin = self.config.detector_origin
+        origin = self.detector_origin
         lags = optics.optical_lags(field.coherence)
         if side == optics.size and origin == "fft":
             start = (side - image_side) // 2

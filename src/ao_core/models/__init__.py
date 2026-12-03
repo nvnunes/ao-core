@@ -1,5 +1,6 @@
 """Shared scientific components for adaptive optics."""
 
+from ._disk_cache import DiskCache
 from ._full_psf import (
     FullPsfCase,
     FullPsfInputs,
@@ -9,9 +10,11 @@ from ._full_psf import (
     FullPsfRequest,
     FullPsfUncertainty,
 )
+from .cache import RamCache
 from .ho._model import NgsHoLookup, ScienceHoLookup
 
 __all__ = [
+    "DiskCache",
     "FullPsfCase",
     "FullPsfInputs",
     "FullPsfModel",
@@ -20,5 +23,6 @@ __all__ = [
     "FullPsfRequest",
     "FullPsfUncertainty",
     "NgsHoLookup",
+    "RamCache",
     "ScienceHoLookup",
 ]

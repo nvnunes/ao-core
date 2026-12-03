@@ -1,11 +1,15 @@
 """Restore modal HO and LO corrections on the cropped science pupil."""
 
+from copy import copy
+
 import numpy as np
 from astropy import units as u
 
 from ._compact_optics import CompactPupilOptics
 from ._temporal_pupil import atmospheric_offset_covariance, half_plane_correction_lags
+from .cache import _cache_key
 from .ho._modal import SETUP_TILE_NODES, ModalHoCorrection, project_modal_geometry
+from .ho._model import _common_optical_inputs
 from .ho._reduced import has_directional_modal_correction
 from .pupil import ARCSEC, make_pupil, optical_pupil
 
@@ -28,7 +32,7 @@ def _temporal_fourier_count(diameter, winds, dt, frames):
 class PupilSampling:
     """Prepare the modal correction and pupil used by Full uncertainty."""
 
-    def __init__(self, config, wave, duration, dt, frames, *, atmospheric_lags=None):
+    def __init__(self, config, wave, duration, dt, frames, *, atmospheric_lags=None, prepare_lags=True):
         settings = config.sampling_uncertainty_model
         projected = project_modal_geometry(config)
         pupil = config.pupil
@@ -47,6 +51,7 @@ class PupilSampling:
             *optics_inputs, _PUPIL_SIDE, order, reference_side=reference
         )
         atmosphere = projected.atmosphere
+        self.atmosphere, self.dt = atmosphere, dt
         self.optics = optics = CompactPupilOptics(
             pupil,
             optical,
@@ -75,7 +80,9 @@ class PupilSampling:
             for start in range(0, radial, rings_per_tile)
         ]
         offsets, self.pairs = optics.pupil_offsets
-        if atmospheric_lags is not None and np.array_equal(atmospheric_lags[0], offsets):
+        if not prepare_lags:
+            self.atmosphere_at_frame = None
+        elif atmospheric_lags is not None and np.array_equal(atmospheric_lags[0], offsets):
             self.atmosphere_at_frame = atmospheric_lags[1]
         else:
             self.atmosphere_at_frame = atmospheric_offset_covariance(atmosphere, dt, offsets)
@@ -98,6 +105,34 @@ class PupilSampling:
         self.bins = np.rint(correction.frequencies * (self.native_count * dt)).astype(
             int
         )
+
+    @classmethod
+    def prepare(cls, config, wave, duration, dt, frames):
+        """Prepare the reusable pupil and correction before attaching per-request lags."""
+        return cls(config, wave, duration, dt, frames, prepare_lags=False)
+
+    @staticmethod
+    def preparation_key(config, wave, duration, dt, frames):
+        settings = config.sampling_uncertainty_model
+        return _cache_key(
+            "full-uncertainty", *_common_optical_inputs(config), config.pupil,
+            config.mirrors, config.mirror_geometries, config.residual_high_order_loop,
+            config.inversion_floor, config.estimator_regularization, settings, wave,
+            _full_sampling_nodes(settings, duration), dt,
+            frames,
+        )
+
+    def for_request(self, atmospheric_lags):
+        """Bind a fresh lag memo or share the active request's compatible one."""
+        prepared = copy(self)
+        offsets = self.atmospheric_lags[0]
+        if atmospheric_lags is None or not np.array_equal(atmospheric_lags[0], offsets):
+            at_frame = atmospheric_offset_covariance(self.atmosphere, self.dt, offsets)
+        else:
+            at_frame = atmospheric_lags[1]
+        prepared.atmosphere_at_frame = at_frame
+        prepared.atmospheric_lags = offsets, at_frame
+        return prepared
 
     def _remove_tilt(self, values):
         q = self.projection

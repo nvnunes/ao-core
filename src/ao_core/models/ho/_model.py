@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 from ...io.ini import IniSource, resolve_ini_path
 from .._physical_config import _read_loop, _read_mirrors
 from .._units import _PhysicalRecord, _quantity
+from ..cache import RamCache, _cache_key
 from ..config import Configuration, LoopConfig
 from ._atmosphere import AtmosphericPhaseModel, science_azimuths
 from ._chromatic import ChromaticPhaseModel
@@ -196,6 +197,10 @@ class NgsHoLookup(Protocol):
     """Supply guide HO images with `lookup(wavelength=..., ngs_positions=...)`.
 
     Return a `HoPsfPrediction` in guide-star order at the sensing wavelength.
+    For cross-request guide-solution reuse, a callable can expose a
+    `cache_identity` revision string or a tuple of strings and numbers.
+    The identity includes the source revision and any bound conditions.
+    Keep it stable across workers to share a disk entry.
     """
 
     def __call__(
@@ -386,6 +391,13 @@ def decode_ho_psf(ini_source: IniSource, config: Configuration) -> HoPsfConfigur
     )
 
 
+def _common_optical_inputs(config):
+    return (
+        config.telescope, config.atmosphere, config.high_order_sources,
+        config.high_order_lenslets, config.fitting, config.high_order_loop,
+    )
+
+
 def _diffraction_fft_side(pupil_pitch, period, image_side):
     return max(image_side, 2 * round(period / (2 * pupil_pitch)))
 
@@ -427,11 +439,9 @@ def _diffraction_image(amplitude, pupil_pitch, period, image_side, detector_orig
 
 @dataclass(frozen=True)
 class _PreparedOptics:
-    config: HoPsfConfiguration
-    period: float
+    detector_origin: str
     image_side: int
-    phase: np.ndarray | None
-    pupil: OpticalPupil | None = None
+    pupil: OpticalPupil
     field: np.ndarray | None = None
     original_map: OriginalMapOptics | None = None
     high_lags: tuple[np.ndarray, np.ndarray] | None = None
@@ -462,7 +472,8 @@ class _PreparedFullCorrection:
     basis: np.ndarray
     working_basis: np.ndarray
     common_covariance: np.ndarray | None
-    phase_command_cross: Callable
+    modes: object
+    command_means: np.ndarray
     science_matrices: Callable | None
     chromatic_model: ChromaticPhaseModel
     cutoff: float
@@ -473,10 +484,27 @@ class _PreparedFullCorrection:
     probe_cross_pairs: np.ndarray | None
 
 
+    def phase_command_cross(self, field_directions, science_weights, precision):
+        correction = self.correction
+        grid, layers = correction.grid, correction.layers
+        lenslets = correction.sensing._lenslets
+        pupil = self.optics.pupil
+        weights = correction.common_rows
+        if self.joint is not None:
+            return self.joint.field_cross(
+                grid, layers, lenslets, pupil, self.tilt_modes, weights,
+                science_weights, field_directions, correction.gain, dtype=precision,
+            )
+        queries = self.metal_queries if precision == np.float32 else None
+        return science_command(
+            grid, layers, lenslets, pupil, weights, self.tilt_modes, self.modes,
+            self.command_means, field_directions, dtype=precision, queries=queries,
+        )
+
 class HoPsfModel:
     """Predict high-order PSFs from a resolved optical configuration.
 
-    Reuse a model sequentially to retain its most recent default Full correction.
+    Supply a caller-owned cache to retain compatible optical preparation.
     """
 
     @dataclass(frozen=True, kw_only=True)
@@ -514,6 +542,7 @@ class HoPsfModel:
         *,
         model: Literal["full", "reduced"] = "full",
         components: HoPsfModel.Components | None = None,
+        cache: RamCache | None = None,
         backend: Literal["cpu", "mps"] = "cpu",
         precision: Literal["float64", "float32"] | None = None,
     ):
@@ -524,6 +553,9 @@ class HoPsfModel:
         science DM adds delayed residual control. Reduced uses modal
         sensing and correction on a compact pupil. Explicit components
         apply only to Full.
+
+        Supply a shared `cache` to reuse default optical preparation across
+        requests. Custom components prepare their own state.
 
         CPU defaults to float64. MPS defaults to and requires float32.
         Reduced uses the selected backend and precision for pupil coherence.
@@ -564,8 +596,10 @@ class HoPsfModel:
         self._backend = backend
         self._precision = precision
         self._components = components
-        self._full_correction = None
-        self._reduced_correction = None
+        if cache is not None and not isinstance(cache, RamCache):
+            raise TypeError("cache must be a RamCache")
+        self._cache = cache
+        self._request_preparation = None
 
     @property
     def model(self) -> Literal["full", "reduced"]:
@@ -723,17 +757,29 @@ class HoPsfModel:
     def _prepare_reduced(self, config, period, wave, image_side):
         from ._reduced import prepare_reduced
 
-        key = self._full_correction_key(config, period, wave, image_side) + (
-            config.sampling_uncertainty_model,
-        )
-        cached = self._reduced_correction
-        if cached is not None and cached[0] == key:
-            return cached[1]
-        self._reduced_correction = None
-        del cached
-        prepared = prepare_reduced(config, period, wave, image_side)
-        self._reduced_correction = key, prepared
-        return prepared
+        return self._optical_preparation(prepare_reduced, config, period, wave, image_side)
+
+    def _optical_preparation(self, prepare, config, period, wave, image_side, *args):
+        cache = self._cache
+        if self.model == "full" and self.backend == "mps":
+            # Full device kernels and field stencils grow during rendering.
+            cache = None
+        local = self._request_preparation
+        if self._components is not None or (cache is None and local is None):
+            return prepare(config, period, wave, image_side, *args)
+        key = self._optical_key(config, period, wave, image_side)
+        if local is not None and key in local:
+            return local[key]
+        if cache is None:
+            value = prepare(config, period, wave, image_side, *args)
+        else:
+            value = cache.get_or_compute(
+                lambda *_: key, prepare, config, period, wave, image_side, *args,
+                policy="ram_and_disk",
+            )
+        if local is not None:
+            local[key] = value
+        return value
 
     def _predict_analytical(self, request):
         config = request.config
@@ -777,25 +823,22 @@ class HoPsfModel:
                 image_side,
                 phase,
             )
-        prepared = _PreparedOptics(config, period, image_side, phase)
-        images, full_flux = self._form_psf(prepared, phase_residual=None)
-        return images, full_flux
+        if phase is None:
+            return _diffraction_image(
+                amplitude, config.pupil.pitch.to_value(u.m), period, image_side,
+                config.detector_origin,
+            )
+        return static_diffraction(config, phase, period, image_side)
 
-    @staticmethod
-    def _full_correction_key(config, period, wavelength, image_side):
-        # These immutable physical inputs retain their identity when field positions
-        # change. The cached state keeps the resolved inputs alive.
-        return (
-            id(config.telescope),
-            id(config.atmosphere),
-            id(config.high_order_sources),
-            id(config.high_order_lenslets),
-            id(config.pupil),
-            id(config.fitting),
-            id(config.high_order_loop),
-            id(config.residual_high_order_loop),
-            tuple(map(id, config.mirrors)),
-            tuple(map(id, config.mirror_geometries)),
+    def _optical_key(self, config, period, wavelength, image_side):
+        return _cache_key(
+            "ho-optics", self.model, self.backend, self.precision,
+            *_common_optical_inputs(config),
+            config.pupil,
+            config.residual_high_order_loop,
+            config.mirrors,
+            config.mirror_geometries,
+            config.sampling_uncertainty_model if self.model == "reduced" else None,
             config.inversion_floor,
             config.estimator_regularization,
             config.tilt_removal,
@@ -869,6 +912,7 @@ class HoPsfModel:
             field = resampled_field(pupil, config.pupil.amplitude, phase)
         gain = correction.gain
         joint = covariance = None
+        modes = None
         if gain:
             joint = TwoStageCovariance.prepare(
                 grid,
@@ -910,37 +954,6 @@ class HoPsfModel:
                 gain,
             )
 
-        def phase_command_cross(field_directions, science_weights, precision):
-            if gain:
-                return joint.field_cross(
-                    grid,
-                    layers,
-                    lenslets,
-                    pupil,
-                    tilt_modes,
-                    weights,
-                    science_weights,
-                    field_directions,
-                    gain,
-                    dtype=precision,
-                )
-            query_options = {}
-            if metal_queries is not None and precision == np.float32:
-                query_options["queries"] = metal_queries
-            return science_command(
-                grid,
-                layers,
-                lenslets,
-                pupil,
-                weights,
-                tilt_modes,
-                modes,
-                command_means,
-                field_directions,
-                dtype=precision,
-                **query_options,
-            )
-
         metal = probe_rows = probe_cross_pairs = None
         if backend == "mps":
             metal = MpsPupilOptics(
@@ -951,7 +964,7 @@ class HoPsfModel:
             probe_rows = metal.x.new_tensor(probe_rows)
 
         prepared = _PreparedOptics(
-            config, period, image_side, phase, pupil, field, optics, high_lags, metal
+            config.detector_origin, image_side, pupil, field, optics, high_lags, metal
         )
         # Bound the intermediate phase/command arrays for larger fields.
         batch_size = _phase_command_batch_size(len(basis), len(weights))
@@ -978,7 +991,8 @@ class HoPsfModel:
             basis=basis,
             working_basis=working_basis,
             common_covariance=covariance,
-            phase_command_cross=phase_command_cross,
+            modes=modes,
+            command_means=command_means,
             science_matrices=science_matrices,
             chromatic_model=ChromaticPhaseModel(config, wavelength),
             cutoff=cutoff,
@@ -990,21 +1004,10 @@ class HoPsfModel:
         )
 
     def _predict_corrected(self, config, period, wavelength, image_side, phase):
-        """Evaluate the field with the latest compatible Full preparation."""
-        if self._components is not None:
-            state = self._prepare_full(config, period, wavelength, image_side, phase)
-        else:
-            key = self._full_correction_key(config, period, wavelength, image_side)
-            cached = self._full_correction
-            if cached is not None and cached[0] == key:
-                state = cached[1]
-            else:
-                self._full_correction = None
-                del cached
-                state = self._prepare_full(
-                    config, period, wavelength, image_side, phase
-                )
-                self._full_correction = key, state
+        """Evaluate the field with compatible Full optical preparation."""
+        state = self._optical_preparation(
+            self._prepare_full, config, period, wavelength, image_side, phase
+        )
         prepared, correction, joint = state.optics, state.correction, state.joint
         pupil, optics, metal = prepared.pupil, prepared.original_map, prepared.metal
         grid, layers, gain = correction.grid, correction.layers, correction.gain
@@ -1128,21 +1131,7 @@ class HoPsfModel:
     @staticmethod
     def _form_psf(prepared, phase_residual, *, use_metal=True):
         """Form the detector image and return its full-plane flux."""
-        config, image_side = prepared.config, prepared.image_side
-        origin = config.detector_origin
-        if phase_residual is None:
-            if prepared.phase is None:
-                return _diffraction_image(
-                    config.pupil.amplitude,
-                    config.pupil.pitch.to_value(u.m),
-                    prepared.period,
-                    image_side,
-                    origin,
-                )
-            return static_diffraction(
-                config, prepared.phase, prepared.period, image_side
-            )
-
+        image_side, origin = prepared.image_side, prepared.detector_origin
         pupil = prepared.pupil
         optics = prepared.original_map
         if use_metal and prepared.metal is not None:

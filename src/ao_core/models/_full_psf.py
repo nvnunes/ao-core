@@ -11,6 +11,7 @@ import numpy as np
 from astropy import units as u
 
 from ._units import _PhysicalRecord, _quantity
+from .cache import RamCache
 from .config import NaturalGuideStar, SourceConfig
 from .ho import HoPsfConfiguration, HoPsfModel, HoPsfPrediction
 from .ho._model import NgsHoLookup, ScienceHoLookup
@@ -213,8 +214,11 @@ class FullPsfModel:
         model: Literal["full", "reduced"] = "full",
         backend: Literal["cpu", "mps"] = "cpu",
         precision: Literal["float64", "float32"] | None = None,
+        cache: RamCache | None = None,
     ):
-        ho = HoPsfModel(model=model, backend=backend, precision=precision)
+        """Select HO/LO modes, execution precision and an optional caller-owned cache."""
+        ho = HoPsfModel(model=model, backend=backend, precision=precision, cache=cache)
+        self.cache = cache
         self._model, self._backend, self._precision = ho.model, ho.backend, ho.precision
 
     @property
@@ -252,7 +256,7 @@ class FullPsfModel:
         Set `include_uncertainty=True` and supply exposure durations to return
         metric variances and sampling coefficients. Exposures use the shared
         native HO and LO frame cadence. Requesting uncertainty preserves
-        the mean PSFs. Each call releases its preparation on return.
+        the mean PSFs. A supplied cache can retain reusable preparation.
         Supply the science HO lookup independently of the LO input source.
         For a configured observation the science lookup receives the original
         field positions in order, including repeats. Fitted LO takes guide

@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from dataclasses import dataclass, replace
+from functools import cache
 
 import numpy as np
 from astropy import units as u
@@ -11,7 +12,8 @@ from .lo import LoBlurModel, LoBlurRequest
 from .lo._analytical import (
     _LoSamplingInputs,
     _prepare_lo_atmosphere_and_pupil,
-    _residual_coma_model,
+    prepare_analytical_geometry,
+    prepare_residual_coma,
 )
 from .lo._optics import _COMA_ORDERS
 from .lo._supplied import (
@@ -37,7 +39,7 @@ class PreparedLo:
 def prepare_lo(model, settings, inputs, configs, *, breakdown, diagnostics, sampling):
     """Prepare compact field covariances and one control solution per asterism."""
     lo = LoBlurModel(
-        model=model.model, backend=model.backend, precision=model.precision
+        model=model.model, backend=model.backend, precision=model.precision, cache=model.cache,
     )
     if inputs.lo is None:
         return _prepare_analytical_lo(
@@ -66,8 +68,10 @@ def _prepare_analytical_lo(
         star.ho_psf is None for config in configs for star in config.ngs
     ):
         guide_model = HoPsfModel(
-            model=lo.model, backend=lo.backend, precision=lo.precision
+            model=lo.model, backend=lo.backend, precision=lo.precision, cache=lo.cache,
         )
+        guide_model._request_preparation = {}
+    geometry = prepare_analytical_geometry(configs[0], settings, lo.cache)
     prepared = []
     for config in configs:
         lo_request = LoBlurRequest(
@@ -76,7 +80,7 @@ def _prepare_analytical_lo(
             ngs_ho=ngs_ho,
             sensing_diagnostics=diagnostics,
         )
-        state = lo._prepare_analytical(lo_request, guide_model=guide_model)
+        state = lo._prepare_analytical(lo_request, geometry=geometry, guide_model=guide_model)
         blur = lo._analytical_blur_model(state)
         blocks = state.covariances.filtered_covariances(
             state.stars,
@@ -118,9 +122,10 @@ def _prepare_fitted_lo(lo, provider, configs, *, breakdown, sampling):
     ]
     fields = [config.science_sources.directions for config in configs]
     filtered = _lookup_compatible_fields(provider, guides, fields, solved)
-    optical_geometry = (
-        _prepare_lo_atmosphere_and_pupil(configs[0]) if sampling else None
-    )
+    @cache
+    def optical_geometry():
+        return _prepare_lo_atmosphere_and_pupil(configs[0])
+
     coma_models = {}
     prepared = []
     for config, guide, field, stars, normalized, solve, covariance in zip(
@@ -167,8 +172,8 @@ def _prepare_fitted_lo(lo, provider, configs, *, breakdown, sampling):
                 raise ValueError("Sampling uncertainty supports coma orders 3, 5 and 7")
             key = (controller.gain, controller.delay, rate, controller.dtype)
             if key not in coma_models:
-                coma_models[key] = _residual_coma_model(
-                    config, controller, *optical_geometry
+                coma_models[key] = prepare_residual_coma(
+                    config, controller, optical_geometry, lo.cache,
                 )
             temporal = _LoSamplingInputs(
                 control=control,

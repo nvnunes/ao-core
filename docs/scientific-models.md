@@ -542,7 +542,7 @@ and apply their own weights. Reduced reuses a science point's pupil coherence
 for every matching asterism and exposure, then releases it before the next point.
 Full uses the grid and Fourier period for the longest exposure in the
 original request. A shorter exposure can therefore have a different variance
-than in a standalone request. Preparation is released at the end of each call.
+than in a standalone request. Request-local preparation is released at the end of each call.
 
 Explicit batches have a default budget of 4 GB (4,000,000,000 bytes) for
 estimated peak AO Core execution buffers and results. Set a positive integer
@@ -555,6 +555,77 @@ rows and columns across wavelengths if images can exceed the resolved
 detector dimensions or its field of view is unavailable. An oversized
 returned image raises `ValueError`. Allow headroom for loaded products,
 provider-sized inputs and numeric library overhead.
+
+### Reusing preparation across requests
+
+Create a caller-owned `RamCache` and pass it to the models that should
+share preparation.
+
+```python
+from ao_core.models import FullPsfModel, RamCache
+
+cache = RamCache(max_bytes=4_000_000_000)
+model = FullPsfModel(model="full", cache=cache)
+```
+
+`RamCache()` defaults to 4 GB. It evicts least recently used entries.
+`cache.size_bytes` reports estimated retained bytes and `cache.clear()`
+releases its entries. Provide a cache to reuse optical preparation,
+calculated guide-star solutions and shared covariance preparation.
+Configured requests and explicit batches share work during each call.
+Full MPS optical workspaces stay within the request.
+The batch buffer budget applies to execution arrays and outputs. The
+RAM cache has its own byte budget.
+
+Cache keys use the resolved inputs a preparation depends on. AO Core
+can share compatible guide-star solutions with a supplied NGS HO
+lookup when the callable exposes a `cache_identity` revision string or
+a tuple of strings and numbers. Include the source revision and any
+bound conditions in that identity. Use the same identity across workers
+to share a disk entry. Use a new identity when the callable can return different images for an
+identical query. With an unversioned callable, the guide-star solve runs
+on each request. Sensing diagnostics also use a fresh guide solution.
+A science HO lookup remains independent of the guide
+and covariance preparation.
+
+### Sharing preparations across workers
+
+```python
+from ao_core.models import DiskCache, FullPsfModel
+
+cache = DiskCache(path="prepared-cache", max_disk_bytes=20_000_000_000)
+model = FullPsfModel(model="full", cache=cache)
+```
+
+Concurrent workers sharing a directory use the same disk limit. You can
+reopen the same directory with a different limit between runs. If the
+saved entries exceed the new budget, opening the cache evicts the least
+recently used entries until they fit. Each worker's RAM tier
+uses `max_bytes`, which defaults to 4 GB. Set it to zero for disk-only
+retention of eligible entries. Use an owner-controlled directory on a filesystem with POSIX file locks.
+The directory stores serialized Python data. Use a trusted directory and
+share it only with workers you trust. Entries are keyed by resolved inputs
+and the preparation code and array-library versions.
+
+Retain reusable preparations in RAM when the time saved justifies their
+memory footprint. Keep an entry RAM-only when rebuilding it is faster
+than reading and deserializing it from the intended storage. Allow disk
+spill when reload is faster and expected reuse repays the initial
+serialization and write cost.
+
+Full CPU and Reduced optical preparations, calculated guide-star solutions,
+and selected shared covariance preparations can spill when evicted from RAM
+or when they exceed its limit. A disk hit is promoted when it fits.
+The writer publishes complete entries, and workers skip a spill when
+another writer or cleaner owns the lock. An entry that fits the total disk
+budget can request background cleanup when available space is short. A
+cleaner that acquires the lock evicts entries by last disk access. Later
+spills can use that space while predictions continue. The disk budget covers serialized
+entries and pending writes. `cache.disk_size_bytes` reports the published
+entries. `cache.clear()` releases this instance's RAM entries.
+Call [`cache.clear_disk_cache()`](reference/api.md#ao_core.models.DiskCache.clear_disk_cache)
+after workers finish to delete the dedicated cache directory and its contents. Existing instances keep their RAM entries.
+Create a new cache instance to use the disk path again.
 
 ### Supplying prediction inputs
 

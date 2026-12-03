@@ -135,9 +135,15 @@ def _execute_batch(
         wave_config = _science_config(config, [point.coordinates for point in all_positions], wave)
         pupil = None
         if grid is not None:
-            pupil = PupilSampling(
-                wave_config, wave, *grid, atmospheric_lags=atmospheric_lags
-            )
+            if model.cache is None:
+                pupil = PupilSampling(wave_config, wave, *grid, atmospheric_lags=atmospheric_lags)
+            else:
+                prepared = model.cache.get_or_compute(
+                    PupilSampling.preparation_key, PupilSampling.prepare, wave_config, wave, *grid,
+                    policy="ram_and_disk",
+                )
+                pupil = prepared.for_request(atmospheric_lags)
+                del prepared
             atmospheric_lags = pupil.atmospheric_lags
         by_asterism = _predict_wavelength(
             model,
@@ -320,7 +326,7 @@ def _predict_wavelength(
     pupil,
     image_shape,
 ):
-    ho = HoPsfModel(model=model.model, backend=model.backend, precision=model.precision)
+    ho = HoPsfModel(model=model.model, backend=model.backend, precision=model.precision, cache=model.cache)
     sampling = (
         SamplingUncertaintyModel(
             model=model.model,

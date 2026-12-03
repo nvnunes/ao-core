@@ -9,7 +9,7 @@ from astropy import units as u
 
 from ._exposure import atmospheric_lags, sampled_lag_indices
 from ._full_psf import FullPsfUncertainty
-from ._metric_covariance import predict_metric_lags
+from ._metric_covariance import pupil_metric_lags
 from ._pupil_sampling import PupilSampling
 from ._reference_psf import MeanPsf, mean_psf_metrics, mean_psf_tilt_hessian
 from ._units import _quantity
@@ -383,17 +383,15 @@ def full_uncertainty(
             optics, image, pixel_scale / u.pix, wave, full_flux=full_flux
         )
         complex_dtype = np.result_type(dtype, np.complex64)
-        values = predict_metric_lags(
-            {"full": indices},
-            None,
+        values = pupil_metric_lags(
+            indices,
             chain((zero,), lags),
-            optics.pupil.basis,
             kernels[:, optics.flat_lag]
             .reshape(len(kernels), *zero.shape)
             .astype(complex_dtype),
             coherence.astype(complex_dtype),
             device=backend,
-        )["full"][1]
+        )
         means.append(mean)
         variances.append(_window_variances(values, frame_counts, indices))
     return _result(request, means, variances)

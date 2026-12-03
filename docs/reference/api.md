@@ -228,13 +228,6 @@ See the [PSF measurement reference](stats.md) for the `ao_core.stats` API.
 ::: ao_core.models.uncertainty
     options:
       members:
-        - FastSettings
-        - LegacySamplingUncertaintyModel
         - MeanPsf
         - SamplingSettings
-        - UncertaintyDiagnostics
         - UncertaintyMetricPrediction
-        - UncertaintyModelSettings
-        - UncertaintyPrediction
-        - UncertaintyRequest
-        - gaussian_ngs_noise_covariance

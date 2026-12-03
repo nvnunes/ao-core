@@ -511,7 +511,7 @@ class Configuration:
     The optical and control records are optional until a model needs them.
     Use an existing AO INI or construct the same records in memory. Supply
     resolved pupil data and the ordered NGS list as needed. The sampling
-    uncertainty settings are shared by Fast, Balanced and Full.
+    uncertainty settings specify the modal and pupil quadrature.
 
     ``mirrors`` holds nominal deformable mirror records in the order supplied
     by the ``[DM]`` section. An empty tuple represents absent mirror inputs.

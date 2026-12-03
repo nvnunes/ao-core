@@ -15,7 +15,7 @@ _DEFAULT_SCIENCE_NODES = (
 
 @dataclass(frozen=True, kw_only=True)
 class SamplingSettings:
-    """Numerical settings shared by Fast, Balanced and Full.
+    """Numerical settings for the science and sensing quadrature.
 
     Pupil sizes are counts per side. The science node counts are lower
     bounds on the radial and azimuthal quadrature for any exposure.
@@ -88,11 +88,3 @@ class SamplingSettings:
                     max(angular, self.science_min_angular_nodes),
                 )
         raise ValueError("The science spatial grid schedule covers exposures through 20 s")
-
-    def _science_grid(
-        self, exposure: float, *, frame_interval: float, minimum_period_frames: int
-    ) -> tuple[int, int, float]:
-        radial, angular = self._science_nodes(exposure)
-        exposure_frames = round(exposure / frame_interval)
-        period_frames = max(2 * exposure_frames, minimum_period_frames)
-        return radial, angular, period_frames * frame_interval

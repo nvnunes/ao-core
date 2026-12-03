@@ -18,7 +18,7 @@ from ._all_order import (
 from ._compact_optics import CompactScienceOptics
 from ._exposure import integrate_metric_lags
 from ._image_response import image_metric_kernels
-from ._metric_covariance import predict_metric_lags
+from ._metric_covariance import pupil_metric_lags
 from ._restored_pupil import FullScienceMean
 from ._tensor_batch import TensorBatch
 from ._units import _count
@@ -484,16 +484,14 @@ def full_single_frame_on_grid(
         structure, _ = optics.restore_phase(position)
         means, kernels, coherence = optics.metric_response(structure)
         pupil_lags = optics.pupil_phase_lags(structure, None, indices)
-        lags = predict_metric_lags(
-            {"full": indices},
-            None,
+        lags = pupil_metric_lags(
+            indices,
             pupil_lags,
-            optics.pupil.basis,
             kernels,
             coherence,
             device=device,
         )
         yield (
             means,
-            integrate_metric_lags("full", lags["full"], prepared.windows[dt], dt),
+            integrate_metric_lags("full", (indices, lags), prepared.windows[dt], dt),
         )

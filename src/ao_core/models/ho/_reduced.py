@@ -9,7 +9,11 @@ from astropy import units as u
 from .._compact_optics import CompactPupilOptics
 from .._restored_pupil import FullScienceMean
 from ..pupil import make_pupil, optical_pupil
-from ._modal import ModalHoCorrection, _required, project_modal_geometry
+from ._modal import (
+    ModalHoCorrection,
+    _required,
+    project_modal_geometry,
+)
 from ._optics import validate_detector_intensity
 from ._static import _original_detector_image, original_map_side
 
@@ -41,6 +45,18 @@ def _reduced_sampling_nodes(settings):
     )
 
 
+def _reduced_pupil_grid(settings):
+    return (
+        settings.reduced_modal_pupil_samples or settings.modal_pupil_samples,
+        settings.reduced_science_pupil_samples or settings.science_pupil_samples,
+        settings.reduced_zernike_radial_order or settings.zernike_radial_order,
+    )
+
+
+def _reduced_grid_key(settings):
+    return _reduced_pupil_grid(settings), _reduced_sampling_nodes(settings)
+
+
 def prepare_reduced(config, period, wavelength, image_side):
     """Form a tilt-selectable HO image from the same reduced modal response."""
     if config.static_opd_sampling == "resampled":
@@ -66,9 +82,7 @@ def prepare_reduced(config, period, wavelength, image_side):
         diameter,
         wavelength,
     )
-    reference_side = settings.reduced_modal_pupil_samples or settings.modal_pupil_samples
-    science_side = settings.reduced_science_pupil_samples or settings.science_pupil_samples
-    order = settings.reduced_zernike_radial_order or settings.zernike_radial_order
+    reference_side, science_side, order = _reduced_pupil_grid(settings)
     modal = make_pupil(*inputs, reference_side, order)
     optical = optical_pupil(*inputs, science_side, order, reference_side=reference_side)
     optics = CompactPupilOptics(
@@ -122,7 +136,7 @@ class _PreparedReduced:
     mean: FullScienceMean
     optics: CompactPupilOptics
 
-    def field(self, xy, *, backend, dtype):
+    def field(self, xy, *, dtype):
         """Evaluate the modal correction at one science field position."""
         mean, optics = self.mean, self.optics
         reconstructors = None
@@ -136,7 +150,7 @@ class _PreparedReduced:
             structure = mean._phase_structure(
                 commands, (mean.waves @ coefficients.T).real
             )
-        coherence = optics._coherence(structure, device=backend, dtype=dtype)
+        coherence = optics._coherence(structure, dtype=dtype)
         return _ReducedField(xy, reconstructors, coherence)
 
     @property
@@ -160,12 +174,12 @@ class _PreparedReduced:
         validate_detector_intensity(image, self.full_flux)
         return image
 
-    def predict(self, positions, image_side, *, backend, precision):
+    def predict(self, positions, image_side, *, precision):
         """Render a science field with one coherence matrix at a time."""
         dtype = np.dtype(precision)
         images = []
         for xy in positions.to_value(u.arcsec):
-            field = self.field(xy, backend=backend, dtype=dtype)
+            field = self.field(xy, dtype=dtype)
             images.append(self.render(field, image_side))
             del field
         return np.stack(images), self.full_flux

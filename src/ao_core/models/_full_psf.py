@@ -256,7 +256,8 @@ class FullPsfModel:
         Set `include_uncertainty=True` and supply exposure durations to return
         metric variances and sampling coefficients. Exposures use the shared
         native HO and LO frame cadence. Requesting uncertainty preserves
-        the mean PSFs. A supplied cache can retain reusable preparation.
+        the mean PSFs. A supplied cache can retain reusable preparation
+        and calculated science HO images across calls.
         Supply the science HO lookup independently of the LO input source.
         For a configured observation the science lookup receives the original
         field positions in order, including repeats. Fitted LO takes guide

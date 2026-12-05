@@ -12,19 +12,20 @@ from ao_core.models.cache import _cache_key, _retained_bytes
 
 def test_ram_cache_reuses_arguments_and_evicts_least_recently_used():
     value = np.zeros((128, 2))
-    cache = RamCache(2 * _retained_bytes((("ram_only", (128, 2)), value)))
+    key = ("ram_only", ("array", 128, 2))
+    cache = RamCache(2 * _retained_bytes((key, value)))
     prepare = Mock(side_effect=lambda *, shape: np.zeros(shape))
 
-    def key(*, shape):
-        return shape
+    def get(shape):
+        return cache.get_or_compute(("array", *shape), prepare, shape=shape)
 
-    first = cache.get_or_compute(key, prepare, shape=(256,))
-    second = cache.get_or_compute(key, prepare, shape=(128, 2))
-    assert cache.get_or_compute(key, prepare, shape=(256,)) is first
+    first = get((256,))
+    second = get((128, 2))
+    assert get((256,)) is first
 
-    cache.get_or_compute(key, prepare, shape=(64, 4))
-    assert cache.get_or_compute(key, prepare, shape=(256,)) is first
-    assert cache.get_or_compute(key, prepare, shape=(128, 2)) is not second
+    get((64, 4))
+    assert get((256,)) is first
+    assert get((128, 2)) is not second
     assert prepare.call_count == 4
     assert cache.size_bytes <= cache.max_bytes
     cache.clear()
@@ -33,15 +34,24 @@ def test_ram_cache_reuses_arguments_and_evicts_least_recently_used():
 
 def test_oversized_entry_keeps_smaller_entries_and_uses_no_ram():
     value = np.zeros(10)
-    cache = RamCache(_retained_bytes((("ram_only", 10), value)))
+    key = ("ram_only", ("array", 10))
+    cache = RamCache(_retained_bytes((key, value)))
     prepare = Mock(wraps=np.zeros)
-    small = cache.get_or_compute(int, prepare, 10)
-    assert cache.get_or_compute(int, prepare, 20).shape == (20,)
-    cache.get_or_compute(int, prepare, 20)
-    assert cache.get_or_compute(int, prepare, 10) is small
+    small = cache.get_or_compute(("array", 10), prepare, 10)
+    assert cache.get_or_compute(("array", 20), prepare, 20).shape == (20,)
+    cache.get_or_compute(("array", 20), prepare, 20)
+    assert cache.get_or_compute(("array", 10), prepare, 10) is small
     assert prepare.call_count == 3
-    assert cache.size_bytes == _retained_bytes((("ram_only", 10), small))
+    assert cache.size_bytes == _retained_bytes((key, small))
     assert RamCache().max_bytes == 4_000_000_000
+
+
+def test_entry_names_distinguish_results_with_the_same_inputs():
+    cache = RamCache()
+    assert cache.get_or_compute(("first", 2), lambda: 1) == 1
+    assert cache.get_or_compute(("second", 2), lambda: 3) == 3
+    assert cache.get_or_compute(("first", 2), lambda: 5) == 1
+    assert cache.get_or_compute(("first",), lambda: 7) == 7
 
 
 def test_fingerprints_distinguish_values_shapes_and_units():
@@ -56,10 +66,10 @@ def test_failed_preparation_does_not_insert_cache_entry():
     cache = RamCache()
     prepare = Mock(side_effect=[RuntimeError("failed"), 15])
     with pytest.raises(RuntimeError, match="failed"):
-        cache.get_or_compute(int, prepare, 3)
+        cache.get_or_compute(("number", 3), prepare, 3)
     assert cache.size_bytes == 0
-    assert cache.get_or_compute(int, prepare, 3) == 15
-    assert cache.get_or_compute(int, prepare, 3) == 15
+    assert cache.get_or_compute(("number", 3), prepare, 3) == 15
+    assert cache.get_or_compute(("number", 3), prepare, 3) == 15
     assert prepare.call_count == 2
 
 
@@ -72,5 +82,5 @@ def test_buffer_views_count_their_shared_backing_once():
 def test_ram_budget_counts_a_large_key():
     cache = RamCache(1024)
     key = b"x" * 2048
-    assert cache.get_or_compute(bytes, len, key) == 2048
+    assert cache.get_or_compute(("length", key), len, key) == 2048
     assert cache.size_bytes == 0

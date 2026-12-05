@@ -1,26 +1,29 @@
 """Request-local scheduling for compatible Full PSF predictions."""
 
 from dataclasses import dataclass, field, fields, replace
-from hashlib import sha256
 from types import MappingProxyType
 
 import numpy as np
 from astropy import units as u
 
 from ._batch_lo import prepare_lo
+from ._cache_keys import CacheKeys
 from ._full_psf import (
     FullPsfOutput,
     FullPsfPrediction,
     FullPsfRequest,
     FullPsfUncertainty,
     _apply_centroid_error_otf,
+    _apply_displacement_mixture,
     _centroid_noise_otf,
 )
 from ._joint_sampling import SamplingUncertaintyModel, _exposure_noise
+from ._physical_config import _asterism_key, _field_point_key
 from ._pupil_sampling import PupilSampling
 from ._units import _quantity
 from .config import SourceConfig
 from .ho import HoPsfModel, HoPsfPrediction, HoPsfRequest
+from .ho._model import _immutable_psf_cube
 from .ho._reduced import has_directional_modal_correction
 from .lo import GaussianBlurModel, LoBlurModel, LowOrderDistribution
 from .lo._temporal import _LoResponse
@@ -37,6 +40,7 @@ class _FieldPoint:
 @dataclass
 class _Asterism:
     guide: object
+    key: tuple
     # Distinct coordinates in insertion order and their row in the LO arrays.
     positions: dict = field(default_factory=dict)
     # By science wavelength, the durations requested at each field point.
@@ -104,10 +108,24 @@ def _execute_batch(
     include_uncertainty, frame_counts, dt, grid, image_shape,
 ):
     cases, groups = batch.cases, batch.groups
+    cache = model.cache
+    keep_diagnostics = FullPsfOutput.LO_DIAGNOSTICS in requested_outputs
+    cache_keys = None
+    if cache is not None:
+        ngs_ho_lookup = (
+            inputs.ngs_ho
+            if inputs.lo is None and not keep_diagnostics and lo_settings.reconstructor_noise_covariance is None
+            else None
+        )
+        cache_keys = CacheKeys(
+            config._cache_keys, model.model, model.precision, ngs_ho_lookup=ngs_ho_lookup,
+            fitted_lo_lookup=inputs.lo,
+        )
+    if grid is not None:
+        max_exposure_key = grid[0]
     configs = [
         _case_config(config, group.guide, tuple(group.positions)) for group in groups
     ]
-    keep_diagnostics = FullPsfOutput.LO_DIAGNOSTICS in requested_outputs
     keep_distribution = (
         FullPsfOutput.DISPLACEMENT in requested_outputs or keep_diagnostics
     )
@@ -117,6 +135,8 @@ def _execute_batch(
         lo_settings,
         inputs,
         configs,
+        groups,
+        cache_keys=cache_keys,
         breakdown=FullPsfOutput.ERROR_BREAKDOWN in requested_outputs,
         diagnostics=keep_diagnostics,
         sampling=include_uncertainty,
@@ -131,16 +151,17 @@ def _execute_batch(
     )
     case_results = [{} for _ in cases]
     atmospheric_lags = None
-    for wave, all_positions in batch.fields_by_wave.items():
+    for wavelength_key, all_positions in batch.fields_by_wave.items():
+        wave = wavelength_key
         wave_config = _science_config(config, [point.coordinates for point in all_positions], wave)
         pupil = None
         if grid is not None:
-            if model.cache is None:
+            if cache is None:
                 pupil = PupilSampling(wave_config, wave, *grid, atmospheric_lags=atmospheric_lags)
             else:
-                prepared = model.cache.get_or_compute(
-                    PupilSampling.preparation_key, PupilSampling.prepare, wave_config, wave, *grid,
-                    policy="ram_and_disk",
+                key = cache_keys.uncertainty_pupil(wavelength=wavelength_key, max_exposure=max_exposure_key)
+                prepared = cache.get_or_compute(
+                    key, PupilSampling.prepare, wave_config, wave, *grid, policy="warmup_only",
                 )
                 pupil = prepared.for_request(atmospheric_lags)
                 del prepared
@@ -160,6 +181,7 @@ def _execute_batch(
             noise_lags,
             pupil,
             image_shape,
+            cache_keys,
         )
         for index, (case, group_index) in enumerate(
             zip(cases, batch.case_groups, strict=True)
@@ -211,36 +233,23 @@ def _schedule_cases(cases, *, fitted, preserve_science_rows):
                 "Fitted LO requires asterisms with directions and magnitudes"
             )
         if fitted:
-            key = tuple(
+            asterism_key = tuple(
                 zip(
-                    map(tuple, guide.directions.value),
+                    map(_field_point_key, guide.directions.value),
                     guide.magnitudes.value,
                     strict=True,
                 )
             )
         else:
-            key = tuple(
-                (
-                    tuple(star.position.value),
-                    star.flux.value,
-                    None
-                    if star.ho_psf is None
-                    else (
-                        star.ho_pixel_scale.value,
-                        star.ho_psf.shape,
-                        sha256(star.ho_psf).digest(),
-                    ),
-                )
-                for star in guide
-            )
-        if key not in guide_index:
-            guide_index[key] = len(groups)
-            groups.append(_Asterism(guide))
-        index = guide_index[key]
+            asterism_key = _asterism_key(guide)
+        if asterism_key not in guide_index:
+            guide_index[asterism_key] = len(groups)
+            groups.append(_Asterism(guide, asterism_key))
+        index = guide_index[asterism_key]
         group = groups[index]
         case_groups.append(index)
         positions = tuple(
-            _FieldPoint(tuple(position), row if preserve_science_rows else None)
+            _FieldPoint(_field_point_key(position), row if preserve_science_rows else None)
             for row, position in enumerate(case.science_positions.value)
         )
         case_positions.append(positions)
@@ -271,8 +280,8 @@ def _case_config(config, guide, positions):
             zenith=None,
             azimuth=None,
         )
-        return replace(config, low_order_sources=sources, ngs=())
-    return replace(config, ngs=guide)
+        return config._with_prediction_axes(low_order_sources=sources, ngs=())
+    return config._with_prediction_axes(ngs=guide)
 
 
 def _science_config(config, positions, wave):
@@ -285,7 +294,7 @@ def _science_config(config, positions, wave):
         azimuth=None,
         magnitudes=None,
     )
-    return replace(config, science_sources=science)
+    return config._with_prediction_axes(science_sources=science)
 
 
 def _batch_noise_lags(groups, lo_fields, frame_counts, dt):
@@ -325,6 +334,7 @@ def _predict_wavelength(
     noise_lags,
     pupil,
     image_shape,
+    cache_keys,
 ):
     ho = HoPsfModel(model=model.model, backend=model.backend, precision=model.precision, cache=model.cache)
     sampling = (
@@ -342,7 +352,7 @@ def _predict_wavelength(
     blurs = {}
     if render_science:
         side, period, metadata = ho._science_layout(config)
-        prepared = ho._prepare_reduced(config, period, wave, side)
+        prepared = ho._prepare_reduced(config, period, wave, side, cache_keys)
         full_flux = prepared.full_flux
         science_positions = config.science_sources.directions
         vector_wavelength = False
@@ -352,7 +362,7 @@ def _predict_wavelength(
                 asterisms_at_point[position].append(index)
     else:
         ho_request = HoPsfRequest(config=config)
-        image = ho._predict(ho_request, provider=source)
+        image = ho._predict(ho_request, provider=source, cache_keys=cache_keys)
         if image_shape is not None and (
             any(
                 actual > bound
@@ -365,11 +375,11 @@ def _predict_wavelength(
         full_flux = image.full_flux
         vector_wavelength = bool(image.metadata.wavelength.ndim)
         if reduced:
-            prepared = ho._prepare_reduced(config, None, wave, None)
+            prepared = ho._prepare_reduced(config, None, wave, None, cache_keys)
         blurred = _blur_asterisms(
-            model, image, all_positions, wave, groups, lo_fields, retained
+            model, image, all_positions, wave, groups, lo_fields, retained, cache_keys,
         )
-    del ho
+        del ho
 
     results = [{} for _ in groups]
     lo_responses = {}
@@ -383,13 +393,16 @@ def _predict_wavelength(
         response = None
         science_position = science_positions[row : row + 1]
         if reduced:
-            response = prepared.field(
-                science_position[0].to_value(u.arcsec), backend=model.backend, dtype=dtype
-            )
+            response = prepared.field(science_position[0].to_value(u.arcsec), dtype=dtype)
         elif pupil is not None:
             response = pupil.field(np.asarray(position.coordinates))
         if render_science:
-            science_psf = prepared.render(response, side)
+            key = (
+                cache_keys.science_ho_psf(wavelength=wave, point=position.coordinates)
+                if cache_keys is not None
+                else None
+            )
+            science_psf = ho._render_reduced_field(prepared, response, side, key)
             indices = asterisms_at_point[position]
         else:
             metadata = image.metadata
@@ -405,9 +418,10 @@ def _predict_wavelength(
             if render_science:
                 if index not in blurs:
                     blurs[index] = _prepare_science_blur(
-                        model, metadata.pixel_scale, science_psf.shape, lo, retained[index]
+                        model, metadata.pixel_scale, science_psf.shape, lo, retained[index],
+                        cache_keys=cache_keys, asterism=group.key,
                     )
-                psf = blurs[index](science_psf[None].copy(), [lo_row])[0]
+                psf = blurs[index](science_psf[None].astype(lo.blur.dtype), [lo_row])[0]
             else:
                 psf = blurred[position][index]
             estimate = None
@@ -451,7 +465,7 @@ def _predict_wavelength(
     return results
 
 
-def _blur_asterisms(model, image, positions, wave, groups, lo_fields, retained):
+def _blur_asterisms(model, image, positions, wave, groups, lo_fields, retained, cache_keys):
     blurred = {position: {} for position in positions}
     for index, group in enumerate(groups):
         requested = group.requests.get(wave, {})
@@ -460,17 +474,23 @@ def _blur_asterisms(model, image, positions, wave, groups, lo_fields, retained):
             continue
         science_positions = [positions[row] for row in rows]
         lo_rows = [group.positions[point.coordinates] for point in science_positions]
-        psfs = _blur_group(
-            model,
-            image,
-            rows,
-            lo_fields[index],
-            lo_rows,
-            retained[index],
+        apply_blur = _prepare_science_blur(
+            model, image.metadata.pixel_scale, image.psfs.shape[-2:], lo_fields[index], retained[index],
+            cache_keys=cache_keys, asterism=group.key,
         )
+        psfs = apply_blur(_blur_input(image.psfs, rows, lo_fields[index].blur.dtype), lo_rows)
         for position, psf in zip(science_positions, psfs, strict=True):
             blurred[position][index] = psf
     return blurred
+
+
+def _blur_input(images, rows, dtype):
+    """Gather one writable blur cube directly in the working precision."""
+    if rows[-1] - rows[0] + 1 == len(rows):
+        return images[rows[0] : rows[-1] + 1].astype(dtype)
+    if images.dtype == dtype:
+        return images[rows]
+    return np.stack([images[row] for row in rows], dtype=dtype)
 
 
 def _displacement(lo):
@@ -481,23 +501,14 @@ def _displacement(lo):
     )
 
 
-def _blur_group(model, image, rows, lo, lo_rows, retained):
-    apply_blur = _prepare_science_blur(
-        model, image.metadata.pixel_scale, image.psfs.shape[-2:], lo, retained
-    )
-    return apply_blur(image.psfs[rows], lo_rows)
-
-
-def _prepare_science_blur(model, pixel_scale, image_shape, lo, retained):
+def _prepare_science_blur(model, pixel_scale, image_shape, lo, retained, *, cache_keys, asterism):
     """Prepare one asterism's blur for writable image rows at this wavelength."""
     distribution = retained if retained is not None else _displacement(lo)
     if isinstance(lo.blur, GaussianBlurModel):
         def blur(psfs, lo_rows):
-            return model.apply_blur(
-                ho_psfs=psfs,
-                pixel_scale=pixel_scale,
-                displacement_distribution=_select_distribution(distribution, lo_rows),
-            )
+            selected = _select_distribution(distribution, lo_rows)
+            _apply_displacement_mixture(psfs, selected, pixel_scale, psfs.dtype)
+            return psfs
 
         return blur
 
@@ -505,10 +516,18 @@ def _prepare_science_blur(model, pixel_scale, image_shape, lo, retained):
     if height != width:
         raise ValueError("Centroid-error rendering requires square PSFs.")
     pixel = _quantity(pixel_scale, u.mas, "pixel_scale", 0)
-    otf = _centroid_noise_otf(distribution, pixel, 2 * width)
+    side = 2 * width
+    if cache_keys is not None and cache_keys.keys.lookup_fourier_centroid_error is not None:
+        key = cache_keys.fourier_noise_otf(
+            asterism=asterism, padded_side=side, pixel_scale=float(pixel.value),
+        )
+        otf = model.cache.get_or_compute(
+            key, _centroid_noise_otf, distribution, pixel, side, policy="warmup_only",
+        )
+    else:
+        otf = _centroid_noise_otf(distribution, pixel, side)
 
     def blur(psfs, lo_rows):
-        psfs = psfs.astype(lo.blur.dtype, copy=False)
         _apply_centroid_error_otf(psfs, lo.residual.noiseless[lo_rows], pixel, otf)
         return psfs
 
@@ -526,8 +545,7 @@ def _select_distribution(distribution, rows):
 def _assemble_case(case, positions, group, lo, distribution, data, requested, wave, uncertainty):
     predictions = [data[position] for position in positions]
     first = predictions[0]
-    psfs = np.stack([item.psf for item in predictions])
-    psfs.setflags(write=False)
+    psfs = _immutable_psf_cube([item.psf for item in predictions])
     metadata = first.metadata
     if any(
         item.vector_wavelength or item.metadata.wavelength != metadata.wavelength
@@ -539,8 +557,7 @@ def _assemble_case(case, positions, group, lo, distribution, data, requested, wa
         )
     science = None
     if FullPsfOutput.SCIENCE_HO in requested:
-        ho_psfs = np.stack([item.ho_psf for item in predictions])
-        ho_psfs.setflags(write=False)
+        ho_psfs = _immutable_psf_cube([item.ho_psf for item in predictions])
         science = HoPsfPrediction(
             positions=case.science_positions,
             psfs=ho_psfs,

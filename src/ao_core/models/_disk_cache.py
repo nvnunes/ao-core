@@ -4,7 +4,9 @@ import logging
 import os
 import pickle
 import sys
+from collections.abc import Iterable
 from contextlib import contextmanager
+from dataclasses import dataclass
 from functools import cache
 from hashlib import sha256
 from importlib.metadata import version
@@ -12,6 +14,7 @@ from pathlib import Path
 from stat import S_ISREG
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import Lock, Thread
+from typing import Literal
 from weakref import finalize
 
 from .cache import _DEFAULT_RAM_BYTES, _MISS, RamCache, _cache_key
@@ -20,6 +23,7 @@ _LOG = logging.getLogger(__name__)
 _LOCK_NAME = ".ao-core-lock"
 _TEMP_PREFIX = ".ao-core-pending-"
 _ENTRY_SUFFIX = ".prepared"
+_DISK_POLICIES = ("ram_and_disk", "warmup_only")
 
 
 @cache
@@ -52,63 +56,63 @@ class _BoundedWriter:
         return size
 
 
-class DiskCache(RamCache):
-    """Extend the worker's RAM cache with a shared local disk tier.
+DiskRetention = Literal["readonly", "warmup", "lru"]
 
-    Use the same disk limit in workers sharing a directory concurrently.
-    Reopen the directory with a different limit to resize the cache between
-    runs. Opening with a smaller limit evicts the least recently used entries
-    as needed. Files contain trusted Python preparations. Use an
-    owner-controlled directory that supports POSIX file locks.
-    Stable keys are strings, numbers, bytes or tuples of these values.
-    The disk limit counts cache entries and pending writes. Workers may
-    compute independently when another writer or cleaner holds the lock.
 
-    Args:
-        path: Path to the directory for shared cache files.
-        max_disk_bytes: Hard size limit for serialized entries in the directory.
-        max_bytes: RAM entry budget per cache instance, defaulting to 4 GB.
-            Set zero for disk-only retention of eligible entries.
+@dataclass(frozen=True, kw_only=True)
+class DiskCachePath:
+    """A disk path, its retention policy, and its optional byte budget.
+
+    The readonly policy reads an existing directory without modifying its
+    files. The warmup policy writes disk-eligible entries directly and
+    preserves them until explicitly removed. The LRU policy evicts older
+    entries for space. Writable paths require a positive disk byte budget.
     """
 
-    def __init__(
-        self,
-        path: str | Path,
-        *,
-        max_disk_bytes: int,
-        max_bytes: int = _DEFAULT_RAM_BYTES,
-    ):
-        if os.name != "posix":
-            raise NotImplementedError("DiskCache requires POSIX file locks")
-        if type(max_disk_bytes) is not int or max_disk_bytes < 1:
+    path: str | Path
+    retention: DiskRetention
+    max_disk_bytes: int | None = None
+
+    def __post_init__(self):
+        if self.retention not in ("readonly", "warmup", "lru"):
+            raise ValueError("retention must be 'readonly', 'warmup' or 'lru'")
+        limit = self.max_disk_bytes
+        valid_limit = type(limit) is int and limit >= 1
+        readonly_without_limit = self.retention == "readonly" and limit is None
+        if not (valid_limit or readonly_without_limit):
             raise ValueError("max_disk_bytes must be a positive integer")
-        super().__init__(max_bytes)
-        self.directory = Path(path).expanduser().resolve()
-        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        object.__setattr__(self, "path", Path(self.path).expanduser().resolve())
+
+
+class _DiskCacheDirectory:
+    """Own the storage and locking for one configured path."""
+
+    def __init__(self, settings):
+        self.directory = settings.path
+        self.max_disk_bytes = settings.max_disk_bytes
+        self.retention = settings.retention
+        if self.retention != "readonly":
+            self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         # Keep the directory inode alive even after the cache path is removed.
         self._directory_fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         finalize(self, os.close, self._directory_fd)
         self._directory_identity = os.fstat(self._directory_fd)
         if self._directory_identity.st_uid != os.getuid() or self._directory_identity.st_mode & 0o022:
             raise ValueError("DiskCache requires an owner-controlled directory")
+        self._format = _format_key()
+        if self.retention == "readonly":
+            return
         lock_fd = os.open(_LOCK_NAME, os.O_CREAT | os.O_RDWR, 0o600, dir_fd=self._directory_fd)
         os.close(lock_fd)
-        self._max_disk_bytes = max_disk_bytes
-        self._format = _format_key()
         self._cleanup_lock = Lock()
         self._cleaner = None
-        over_budget = self.disk_size_bytes > self.max_disk_bytes
+        over_budget = self.retention == "lru" and self.disk_size_bytes > self.max_disk_bytes
         if over_budget or next(self.directory.glob(_TEMP_PREFIX + "*"), None) is not None:
             with self._reservation(blocking=over_budget) as reserved:
                 if reserved:
                     self._discard_pending_files()
                     if over_budget:
                         self._trim_disk(headroom=0)
-
-    @property
-    def max_disk_bytes(self) -> int:
-        """Byte limit this cache enforces for its disk directory."""
-        return self._max_disk_bytes
 
     @property
     def disk_size_bytes(self) -> int:
@@ -126,6 +130,8 @@ class DiskCache(RamCache):
         Cleanup requires write permission on the parent directory. Raises
         ValueError if the cache directory contains unrelated files.
         """
+        if self.retention == "readonly":
+            raise ValueError(f"Cannot clear a readonly disk cache path: {self.directory}")
         with self._reservation(blocking=True) as reserved:
             if not reserved:
                 return
@@ -164,10 +170,10 @@ class DiskCache(RamCache):
 
     def _path(self, key):
         policy, identity = key
-        if policy != "ram_and_disk":
+        if policy not in _DISK_POLICIES:
             return None
         try:
-            name = _cache_key(self._format, identity).hex()
+            name = _cache_key(self._format, policy, identity).hex()
         except TypeError:
             return None
         return self.directory / (name + _ENTRY_SUFFIX)
@@ -197,8 +203,9 @@ class DiskCache(RamCache):
                 except (EOFError, pickle.UnpicklingError, AttributeError, ImportError, ValueError):
                     self._retire_corrupt_entry(path, os.fstat(stream.fileno()))
                     return _MISS
-                # Mark the inode used even when another worker is evicting by path.
-                os.utime(stream.fileno(), None)
+                if self.retention != "readonly":
+                    # Mark the inode used even when another worker is evicting by path.
+                    os.utime(stream.fileno(), None)
                 return value
         except FileNotFoundError:
             return _MISS
@@ -207,11 +214,17 @@ class DiskCache(RamCache):
             return _MISS
 
     def _retire_corrupt_entry(self, path, opened):
+        if self.retention != "lru":
+            return
         with self._reservation() as reserved:
             if reserved and os.path.samestat(opened, path.stat()):
                 path.unlink()
 
-    def _spill(self, key, entry):
+    def _contains(self, key):
+        path = self._path(key)
+        return path is not None and self._owns_disk_directory() and path.is_file()
+
+    def _spill(self, key, value):
         path = self._path(key)
         if path is None or path.exists():
             return
@@ -222,10 +235,10 @@ class DiskCache(RamCache):
                     return
                 self._discard_pending_files()
                 available = self.max_disk_bytes - self.disk_size_bytes
-                required = self._write_entry(path, entry.value, available)
+                required = self._write_entry(path, value, available)
         except (OSError, pickle.PicklingError, AttributeError, TypeError):
             _LOG.debug("Could not spill prepared entry %s", path, exc_info=True)
-        if required is not None and required <= self.max_disk_bytes:
+        if self.retention == "lru" and required is not None and required <= self.max_disk_bytes:
             self._request_cleanup(required)
 
     def _discard_pending_files(self):
@@ -270,3 +283,115 @@ class DiskCache(RamCache):
                 break
             path.unlink(missing_ok=True)
             used -= size
+
+
+class DiskCache(RamCache):
+    """Extend the worker's RAM cache with shared disk paths.
+
+    Supply either one path with a disk budget or an ordered collection of
+    path settings with at most one writable path. Reads search RAM first
+    and then disk in the configured order. A writable LRU path receives
+    spills. A warmup path writes newly computed disk-eligible values
+    directly. Use the same disk budget for concurrent writers to that path.
+
+    Each path stores trusted Python preparations and requires an
+    owner-controlled directory with POSIX file locks.
+
+    Args:
+        path: Single disk path with LRU retention.
+        max_disk_bytes: Serialized byte budget for the single-path form.
+        max_bytes: RAM byte budget per instance, defaulting to 4 GB.
+        paths: Disk path settings in lookup order.
+    """
+
+    def __init__(
+        self,
+        path: str | Path | None = None,
+        *,
+        max_disk_bytes: int | None = None,
+        max_bytes: int = _DEFAULT_RAM_BYTES,
+        paths: Iterable[DiskCachePath] | None = None,
+    ):
+        if os.name != "posix":
+            raise NotImplementedError("DiskCache requires POSIX file locks")
+        super().__init__(max_bytes)
+        if paths is None:
+            if path is None:
+                raise ValueError("Provide a single cache path or an ordered collection of paths")
+            settings = DiskCachePath(path=path, max_disk_bytes=max_disk_bytes, retention="lru")
+            paths = (settings,)
+        elif path is not None or max_disk_bytes is not None:
+            raise ValueError("Use either a single path with max_disk_bytes or paths")
+
+        settings_by_path = {}
+        for settings in paths:
+            if not isinstance(settings, DiskCachePath):
+                raise TypeError("paths must contain DiskCachePath values")
+            if settings.path in settings_by_path:
+                raise ValueError(f"Duplicate disk cache path: {settings.path}")
+            settings_by_path[settings.path] = settings
+        if not settings_by_path:
+            raise ValueError("Provide at least one disk cache path")
+        writable = [settings.path for settings in settings_by_path.values() if settings.retention != "readonly"]
+        if len(writable) > 1:
+            raise ValueError("DiskCache accepts at most one writable path")
+        self.directory = writable[0] if writable else None
+        self._directories = {
+            path: _DiskCacheDirectory(settings) for path, settings in settings_by_path.items()
+        }
+        self._write_directory = self._directories.get(self.directory)
+
+    @property
+    def max_disk_bytes(self) -> int | None:
+        """Serialized byte budget for the write path, if configured."""
+        return None if self._write_directory is None else self._write_directory.max_disk_bytes
+
+    @property
+    def disk_size_bytes(self) -> int:
+        """Observed bytes in published entries at the write path."""
+        return 0 if self._write_directory is None else self._write_directory.disk_size_bytes
+
+    def clear_disk_cache(self, *, path: str | Path | None = None) -> None:
+        """Remove one dedicated cache directory after its workers finish.
+
+        The default is the writable path. Readonly paths reject removal.
+        Existing cache instances retain their RAM entries. Reopen the cache
+        to use the removed path again.
+        """
+        directory = self._write_directory if path is None else self._directory_for(path)
+        if directory is None:
+            raise ValueError("DiskCache has no writable path to clear")
+        directory.clear_disk_cache()
+
+    def _directory_for(self, path):
+        resolved = Path(path).expanduser().resolve()
+        directory = self._directories.get(resolved)
+        if directory is None:
+            raise ValueError(f"Unknown disk cache path: {resolved}")
+        return directory
+
+    def _load(self, key):
+        if key[0] in _DISK_POLICIES:
+            for directory in self._directories.values():
+                value = directory._load(key)
+                if value is not _MISS:
+                    return value
+        return _MISS
+
+    def _store(self, key, value):
+        directory = self._write_directory
+        if directory is not None and directory.retention == "warmup" and key[0] in _DISK_POLICIES:
+            self._spill(key, value)
+            return
+        super()._store(key, value)
+
+    def _spill(self, key, value):
+        if self._write_directory is None:
+            return
+        if any(
+            directory._contains(key)
+            for directory in self._directories.values()
+            if directory is not self._write_directory
+        ):
+            return
+        self._write_directory._spill(key, value)

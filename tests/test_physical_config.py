@@ -314,6 +314,68 @@ def test_ini_static_map_is_science_arm_opd(tmp_path):
     np.testing.assert_array_equal(common.science_path_opd.to_value(u.nm), science_ncpa + 5)
 
 
+@pytest.mark.parametrize("suffix", [".fits", ".fits.gz", None])
+def test_pupil_fingerprints_use_file_contents_and_map_sampling(tmp_path, suffix):
+    pupil_path = tmp_path / f"pupil{suffix}" if suffix is not None else None
+    ncpa_path = tmp_path / "ncpa.fits"
+    amplitude = np.arange(1, 17, dtype=float).reshape(4, 4)
+    opd = np.arange(16, dtype=float).reshape(4, 4)
+    fits.writeto(ncpa_path, opd)
+
+    ini = tmp_path / "system.ini"
+    settings = f"[telescope]\nTelescopeDiameter = 8\nResolution = 4\nPathStaticOn = {ncpa_path.name}\n"
+    if pupil_path is not None:
+        fits.writeto(pupil_path, amplitude)
+        settings += f"PathPupil = {pupil_path.name}\n"
+    ini.write_text(settings, encoding="utf-8")
+    first = load_ao_configuration(ini).pupil
+    if pupil_path is not None:
+        np.testing.assert_array_equal(first.amplitude, amplitude)
+    assert first._for_guiding()._sampling_cache_key == first._sampling_cache_key
+
+    header = fits.Header({"REVISION": 1})
+    if pupil_path is not None:
+        fits.writeto(pupil_path, amplitude, header, overwrite=True)
+    fits.writeto(ncpa_path, opd, header, overwrite=True)
+    revised = load_ao_configuration(ini).pupil
+    np.testing.assert_array_equal(revised.amplitude, first.amplitude)
+    np.testing.assert_array_equal(revised.science_ncpa, first.science_ncpa)
+    assert (revised._sampling_cache_key != first._sampling_cache_key) == (pupil_path is not None)
+    assert revised._science_ncpa_cache_key != first._science_ncpa_cache_key
+
+    ini.write_text(settings + "PupilAngle = 90\n", encoding="utf-8")
+    rotated = load_ao_configuration(ini).pupil
+    assert rotated._sampling_cache_key != revised._sampling_cache_key
+    assert rotated._science_ncpa_cache_key == revised._science_ncpa_cache_key
+    assert not np.array_equal(rotated.science_ncpa, revised.science_ncpa)
+
+
+@pytest.mark.parametrize("file_backed", [False, True])
+def test_apodized_pupil_fingerprint_depends_on_source(tmp_path, file_backed):
+    ini = tmp_path / "system.ini"
+    settings = (
+        "[telescope]\nTelescopeDiameter = 8\nResolution = 4\n"
+        "ObscurationRatio = 0.4\nPathApodizer = apodizer.fits\n"
+    )
+    if file_backed:
+        fits.writeto(tmp_path / "pupil.fits", np.ones((4, 4)))
+        settings += "PathPupil = pupil.fits\n"
+    ini.write_text(settings, encoding="utf-8")
+    apodizer = tmp_path / "apodizer.fits"
+    pixels = np.full((4, 4), 0.5)
+    fits.writeto(apodizer, pixels)
+    initial = load_ao_configuration(ini).pupil
+
+    fits.writeto(apodizer, pixels, fits.Header({"REVISION": 1}), overwrite=True)
+    revised = load_ao_configuration(ini).pupil
+    np.testing.assert_array_equal(initial.amplitude, revised.amplitude)
+    assert (initial._sampling_cache_key != revised._sampling_cache_key) == file_backed
+
+    fits.writeto(apodizer, pixels * 1.5, overwrite=True)
+    changed = load_ao_configuration(ini).pupil
+    assert changed._sampling_cache_key != revised._sampling_cache_key
+
+
 def test_loader_rebinds_relative_pupil_before_decoding(tmp_path, monkeypatch):
     config_dir = tmp_path / "config"
     config_dir.mkdir()

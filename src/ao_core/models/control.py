@@ -388,7 +388,10 @@ def reconstructed_noise_covariance(
         raise ValueError(
             "measurement_variances must give one nonnegative value per NGS"
         )
-    return np.einsum("g,gab,gcb->ac", variances, blocks, blocks)
+    covariance = np.einsum("g,gab,gcb->ac", variances, blocks, blocks)
+    # The two contractions of the off-diagonal can round differently.
+    covariance[0, 1] = covariance[1, 0] = 0.5 * covariance[0, 1] + 0.5 * covariance[1, 0]
+    return covariance
 
 
 def _validate_scalar_decomposition(

@@ -224,18 +224,11 @@ class CompactPupilOptics:
         pairs = self.flat_lag.reshape(len(self.pupil.coordinates), -1)
         return offsets, pairs
 
-    def _coherence(self, structure, *, device="cpu", dtype=np.float64):
+    def _coherence(self, structure, *, dtype=np.float64):
         if self.tilt is not None:
             structure = _without_science_tilt(structure, self.tilt)
         variance = (structure - self.high_pairs).astype(dtype, copy=False)
-        if device == "mps":
-            import torch
-
-            variance = (
-                (-0.5 * torch.as_tensor(variance, device="mps")).exp().cpu().numpy()
-            )
-        else:
-            variance = _coherence_from_variance_buffer(variance)
+        variance = _coherence_from_variance_buffer(variance)
         return self.static_pairs * variance
 
     def optical_lags(self, coherence):

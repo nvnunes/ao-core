@@ -248,6 +248,20 @@ def test_tip_tilt_control_uses_actual_feedback_for_noise(dtype):
     assert control.scalar_feedback.projectors is not control.scalar_feedback.projectors
 
 
+
+def test_projected_float32_noise_is_exactly_symmetric():
+    weights = np.array([
+        [-0.088238604, 0.88056731, 0.76140505, -0.97453469, 1.8149399, 0.27746728],
+        [0.95083183, 0.33099413, 1.7157792, -0.3475171, -0.62213069, 0.41314766],
+    ], dtype=np.float32)
+    variances = np.array([0.21, 0.083, 0.055], dtype=np.float32)
+    noise = reconstructed_noise_covariance(weights, variances)
+    assert noise.dtype == np.float32
+    np.testing.assert_array_equal(noise, noise.T)
+    reference = reconstructed_noise_covariance(weights.astype(np.float64), variances.astype(np.float64))
+    np.testing.assert_allclose(noise, reference, rtol=4e-7)
+
+
 def test_two_axis_sensing_gains_use_interleaved_ngs_measurements():
     weights = np.array([[0.7, 0.1, 0.3, -0.1], [0.05, 0.6, -0.05, 0.4]])
     gains = np.array([[[0.8, 0.13], [0.09, 0.7]], [[0.7, -0.1], [0.02, 0.9]]])

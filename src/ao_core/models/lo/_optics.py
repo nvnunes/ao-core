@@ -8,6 +8,7 @@ The six coma shapes have unit pupil RMS in order 3/5/7, with x then y axes.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cached_property
 
 import numpy as np
 from astropy import units as u
@@ -57,6 +58,11 @@ class _OpticalCalibration:
     centroid_scale: float
     fine_pixel_scale: float
     detector_pixel_scale: float
+
+    @cached_property
+    def kernels(self):
+        """Prepare the modal kernels shared by guide measurements."""
+        return self.response.kernel_otfs()
 
 
 def prepare_pupil_modes(

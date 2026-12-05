@@ -15,7 +15,7 @@ def pair_search_tables(marginal, conditional):
     edges = np.arange(CDF_BUCKETS + 1) / CDF_BUCKETS
     bounds = np.array(
         [
-            np.searchsorted(row, edges + offset)
+            np.searchsorted(row, edges + offset, side="right")
             for row, offset in zip(cdf, offsets, strict=True)
         ]
     )
@@ -25,12 +25,14 @@ def pair_search_tables(marginal, conditional):
 def _lookup(cdf, offsets, bounds, row, draw):
     bucket = int(draw * CDF_BUCKETS)
     lower, upper = bounds[row, bucket], bounds[row, bucket + 1]
-    value = draw + offsets[row]
-    # Keep the same offset arithmetic and left-boundary rule as the
-    # original flattened CDF, within the part of the row that can match.
+    offset = offsets[row]
+    value = draw + offset
+    if value >= offset + 1:
+        value = np.nextafter(float(offset + 1), float(offset))
+    # Select the first CDF value strictly above the draw to skip zero mass.
     while lower < upper:
         middle = (lower + upper) // 2
-        if cdf[row, middle] < value:
+        if cdf[row, middle] <= value:
             lower = middle + 1
         else:
             upper = middle
@@ -92,11 +94,14 @@ def _sum_decoded_fused(covariances, weights, probability, indices, add):
 
 
 def _decode_numpy(cdf, offsets, bounds, draws, indices):
-    aa, cc = np.searchsorted(cdf[0], draws[:, (0, 2)]).T
+    aa, cc = np.searchsorted(cdf[0], draws[:, (0, 2)], side="right").T
     conditional = cdf[1:].ravel()
     size = cdf.shape[1]
-    bb = np.searchsorted(conditional, draws[:, 1] + offsets[aa + 1]) - aa * size
-    dd = np.searchsorted(conditional, draws[:, 3] + offsets[cc + 1]) - cc * size
+    offsets_a, offsets_c = offsets[aa + 1], offsets[cc + 1]
+    draw_b = np.minimum(draws[:, 1] + offsets_a, np.nextafter(offsets_a + 1.0, offsets_a))
+    draw_d = np.minimum(draws[:, 3] + offsets_c, np.nextafter(offsets_c + 1.0, offsets_c))
+    bb = np.searchsorted(conditional, draw_b, side="right") - aa * size
+    dd = np.searchsorted(conditional, draw_d, side="right") - cc * size
     if np.any(aa >= bb) or np.any(cc >= dd):
         raise ValueError("Invalid unordered pupil pair in the numerical quadrature")
     indices[:, 0], indices[:, 1], indices[:, 2], indices[:, 3] = aa, bb, cc, dd

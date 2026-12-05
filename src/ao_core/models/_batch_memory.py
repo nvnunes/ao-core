@@ -12,6 +12,7 @@ from ._all_order import (
     SOBOL_POWER,
     SOBOL_REPLICATES,
 )
+from ._batch_lo import _guide_positions
 from ._centroid import _CENTROID_DRAW_TILE, _centroid_count_bins
 from ._compact_optics import _pupil_cells
 from ._displacement import _EMPIRICAL_OTF_OVERSAMPLE
@@ -198,12 +199,8 @@ class BatchBufferPlan:
         )
         return wave.to_value(u.m) / (pixel * u.pix).to_value(u.rad), side
 
-    def _guide_preparation(self, group, stars):
-        if (
-            self.inputs.lo is not None
-            or self.inputs.ngs_ho is not None
-            or all(star.ho_psf is not None for star in group.guide)
-        ):
+    def _guide_preparation(self, stars):
+        if self.inputs.lo is not None or self.inputs.ngs_ho is not None:
             return 0
         period, side = self._guide_sampling
         optics = (
@@ -360,14 +357,6 @@ class BatchBufferPlan:
     def _sampled_history_bytes(stars):
         return 2 * centroid_noise_frames(stars) * _REAL
 
-    def _guide_image_bytes(self, group):
-        if self.inputs.ngs_ho is not None:
-            return 0
-        if all(star.ho_psf is not None for star in group.guide):
-            return sum(star.ho_psf.nbytes for star in group.guide)
-        _, side = self._guide_sampling
-        return len(group.guide) * side**2 * _REAL
-
     def _centroid_table_peak(self, batch):
         rate = self.config.low_order_loop.frame_rate
         photons = max(
@@ -386,12 +375,7 @@ class BatchBufferPlan:
     def peak_bytes(self, batch):
         """Estimate peak buffer bytes, including retained results."""
         fitted = self.inputs.lo is not None
-        guide_images = (
-            sum(self._guide_image_bytes(group) for group in batch.groups)
-            if not fitted and FullPsfOutput.LO_DIAGNOSTICS in self.outputs
-            else 0
-        )
-        output = self._outputs(batch) + guide_images
+        output = self._outputs(batch)
         star_counts = [
             len(group.guide.directions) if fitted else len(group.guide)
             for group in batch.groups
@@ -403,6 +387,7 @@ class BatchBufferPlan:
             (axes * stars) ** 2 + 2 * field * (axes * stars + 8)
             for stars, field in zip(star_counts, field_counts, strict=True)
         )
+        guide_preparation = guide_work = 0
         if fitted:
             # One compatible set can receive the combined field covariance blocks.
             lo_peak = _REAL * (
@@ -418,13 +403,13 @@ class BatchBufferPlan:
                 coma = 6 * field + (2 + _COMA_AXES + 2 * axes) * stars
                 coma *= self._coma_nodes * _COMPLEX
                 lo_peak = max(lo_peak, tilt * _REAL + max(2 * tilt * _COMPLEX, coma))
-            lo_peak = max(
-                lo_peak,
-                max(
-                    self._guide_preparation(group, stars)
-                    for group, stars in zip(batch.groups, star_counts, strict=True)
-                ),
-            )
+            if self.inputs.ngs_ho is None:
+                unique_guides = len(_guide_positions(batch.groups))
+                guide_preparation = self._guide_preparation(unique_guides)
+                _, guide_side = self._guide_sampling
+                guide_work = unique_guides * guide_side**2 * _REAL
+                if FullPsfOutput.LO_DIAGNOSTICS in self.outputs:
+                    output += guide_work
         if not fitted or self.frames:
             lo_state += self._coma_nodes * (
                 (2 + 2 * self.layers) * _REAL
@@ -471,7 +456,7 @@ class BatchBufferPlan:
             self._wavelength(wave, positions, batch)
             for wave, positions in batch.fields_by_wave.items()
         )
-        return lo_state + max(lo_peak + guide_images, wave_peak + output)
+        return lo_state + max(guide_preparation, lo_peak + guide_work, wave_peak + output)
 
     def _wavelength(self, wave, positions, batch):
         fields = [group.requests.get(wave, {}) for group in batch.groups]

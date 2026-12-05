@@ -66,9 +66,19 @@ class NgsSensingModel:
         self, pupil: _PupilModes, wavelength: u.Quantity, detector: DetectorConfig,
         one_offsets, multi_offsets,
     ):
-        self.optical = _prepare_optical_calibration(
+        optical = _prepare_optical_calibration(
             pupil, wavelength, detector.pixel_scale, int(detector.field_of_view.value)
         )
+        self._bind(optical, detector, one_offsets, multi_offsets)
+
+    @classmethod
+    def _from_optical(cls, optical, detector, one_offsets, multi_offsets):
+        sensing = cls.__new__(cls)
+        sensing._bind(optical, detector, one_offsets, multi_offsets)
+        return sensing
+
+    def _bind(self, optical, detector, one_offsets, multi_offsets):
+        self.optical = optical
         self.detector = detector
         self.one_offsets = _displacement_offsets(one_offsets)
         self.multi_offsets = _displacement_offsets(multi_offsets)
@@ -175,7 +185,7 @@ class NgsSensingModel:
             table = self.prepare_centroid_table(photons)
         derivatives = optical.response.image_derivatives(
             image,
-            self._kernels,
+            optical.kernels,
             pixel_scale=pixel * u.mas / u.pix,
             optical_pixel_scale=optical.fine_pixel_scale * u.mas / u.pix,
         )
@@ -223,10 +233,3 @@ class NgsSensingModel:
         coordinates = 2 * self.optical.response.detector_side**2
         doubles = moments + coordinates + 4 + 2 * _CENTROID_NODES
         return doubles * np.dtype(np.float64).itemsize + count_bins * np.dtype(int).itemsize
-
-    @property
-    def _kernels(self):
-        """Prepare the fixed optical modal kernels once, independent of NGS sampling."""
-        if not hasattr(self, "_modal_kernels"):
-            self._modal_kernels = self.optical.response.kernel_otfs()
-        return self._modal_kernels

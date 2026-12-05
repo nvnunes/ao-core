@@ -236,3 +236,5 @@ See the [PSF measurement reference](stats.md) for the `ao_core.stats` API.
 ::: ao_core.models.RamCache
 
 ::: ao_core.models.DiskCache
+
+::: ao_core.models.DiskCachePath

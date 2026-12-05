@@ -3,7 +3,10 @@
 from ast import literal_eval
 from collections.abc import Callable, Iterable
 from configparser import ConfigParser
+from contextlib import contextmanager
 from dataclasses import dataclass, field, fields, replace
+from functools import cached_property
+from hashlib import file_digest
 from numbers import Integral, Real
 from pathlib import Path
 from typing import Literal, Self, overload
@@ -23,6 +26,7 @@ from ..io.ini import (
 )
 from ._sampling_grid import SamplingSettings
 from ._units import _PhysicalRecord, _quantity
+from .cache import _cache_key
 
 
 def _quantities(record, **fields):
@@ -398,6 +402,18 @@ class LoopConfig:
         return _read_loop(parser, stage)
 
 
+def _lo_loop_key(
+    gain: float | u.Quantity | None,
+    delay_frames: float | None,
+    frame_rate: u.Quantity | None,
+) -> bytes:
+    return _cache_key(
+        None if gain is None else float(gain),
+        None if delay_frames is None else float(delay_frames),
+        None if frame_rate is None else float(frame_rate.to_value(u.Hz)),
+    )
+
+
 @dataclass(frozen=True, kw_only=True, eq=False)
 class Pupil(_PhysicalRecord):
     """Resolved pupil amplitude, spatial sampling, and static optical path.
@@ -446,6 +462,27 @@ class Pupil(_PhysicalRecord):
                 raise ValueError("science_ncpa must have the pupil amplitude shape")
             object.__setattr__(self, "science_ncpa", ncpa)
 
+    @cached_property
+    def _sampling_cache_key(self):
+        return _cache_key(self.amplitude, self.pitch)
+
+    @cached_property
+    def _common_opd_cache_key(self):
+        return _cache_key(self.static_opd)
+
+    @cached_property
+    def _science_ncpa_cache_key(self):
+        return _cache_key(self.science_ncpa)
+
+    def _for_guiding(self):
+        if self.science_ncpa is None:
+            return self
+        guide = replace(self, science_ncpa=None)
+        sampling_key = self.__dict__.get("_sampling_cache_key")
+        if sampling_key is not None:
+            object.__setattr__(guide, "_sampling_cache_key", sampling_key)
+        return guide
+
     @property
     def science_path_opd(self) -> u.Quantity:
         """Return the sum of common-path and science-arm OPD in nm."""
@@ -471,14 +508,10 @@ class NaturalGuideStar(_PhysicalRecord):
     Attributes:
         position: Cartesian (x, y) angular offsets in the shared field frame.
         flux: Positive effective incident photon rate at the NGS sensor.
-        ho_psf: Optional geometrically centred HO image in incident-photon fractions.
-        ho_pixel_scale: Angular pixel scale for the supplied HO image.
     """
 
     position: u.Quantity
     flux: u.Quantity
-    ho_psf: np.ndarray | None = None
-    ho_pixel_scale: u.Quantity | None = None
 
     def __post_init__(self):
         position = _quantity(self.position, u.arcsec, "position", 1)
@@ -490,33 +523,23 @@ class NaturalGuideStar(_PhysicalRecord):
         )
         _positive(self, "flux")
 
-        image = self.ho_psf
-        if (image is None) != (self.ho_pixel_scale is None):
-            raise ValueError("Supply the NGS HO PSF with its pixel scale")
-        if image is not None:
-            image = np.asarray(image)
-            if image.dtype.kind not in "fiu":
-                raise ValueError("NGS HO PSF pixels must be real numbers")
-            image = np.asarray(image, dtype=np.float64)
-            if (
-                image.ndim != 2
-                or image.shape[0] != image.shape[1]
-                or len(image) < 3
-                or not np.isfinite(image).all()
-                or np.any(image < 0)
-                or not 0 < image.sum() <= 1 + 1e-6
-            ):
-                raise ValueError(
-                    "NGS HO PSF must be square and incident-flux normalized"
-                )
-            image = np.frombuffer(image.tobytes(), dtype=image.dtype).reshape(
-                image.shape
-            )
-            scale = _quantity(self.ho_pixel_scale, u.mas / u.pix, "ho_pixel_scale", 0)
-            if scale.value <= 0:
-                raise ValueError("NGS HO PSF pixel scale must be positive")
-            object.__setattr__(self, "ho_psf", image)
-            object.__setattr__(self, "ho_pixel_scale", scale)
+
+def _field_point_key(point):
+    """Identify one resolved Cartesian field position in arcseconds."""
+    x, y = point
+    # Canonicalize negative zero when hashing coordinates to disk.
+    return float(x) + 0.0, float(y) + 0.0
+
+
+def _asterism_key(stars):
+    """Identify a resolved guide-star sequence in matrix order."""
+    return tuple(
+        (
+            *_field_point_key(star.position.to_value(u.arcsec)),
+            float(star.flux.to_value(u.photon / u.s)),
+        )
+        for star in stars
+    )
 
 
 @dataclass(frozen=True, kw_only=True, eq=False)
@@ -733,6 +756,15 @@ def _telescope_map_path(section, key, ini_path):
     return path
 
 
+@contextmanager
+def _open_fingerprinted_file(path):
+    """Hash the file contents and rewind the same open stream for parsing."""
+    with path.open("rb") as stream:
+        fingerprint = file_digest(stream, "sha256").digest()
+        stream.seek(0)
+        yield stream, fingerprint
+
+
 def _read_pupil(ini_parser, ini_path, telescope):
     if not ini_parser.has_section("telescope"):
         return None
@@ -752,8 +784,13 @@ def _read_pupil(ini_parser, ini_path, telescope):
     pitch = telescope.diameter / side
     angle = section.getfloat("PupilAngle", fallback=0.0)
 
-    def load_map(path):
-        data = np.array(fits.getdata(path), dtype=np.float64)
+    def load_map(path, *, hash_file=True):
+        if hash_file:
+            with _open_fingerprinted_file(path) as (stream, fingerprint):
+                data = np.array(fits.getdata(stream), dtype=np.float64)
+        else:
+            data = np.array(fits.getdata(path), dtype=np.float64)
+            fingerprint = None
         if data.ndim != 2 or min(data.shape) < 2 or np.isinf(data).any():
             raise ValueError(f"Expected a finite two-dimensional telescope map: {path}")
         data[np.isnan(data)] = 0
@@ -761,8 +798,9 @@ def _read_pupil(ini_parser, ini_path, telescope):
             data = rotate(data, angle, reshape=False)
         if data.shape != (side, side):
             data = zoom(data, [side / length for length in data.shape], order=1)
-        return data
+        return data, fingerprint
 
+    pupil_file_key = apodizer_file_key = ncpa_file_key = None
     if pupil_path is None:
         xy = (np.arange(side) - (side - 1) / 2) * (2.0 / side)
         radius = np.hypot(xy[:, None], xy)
@@ -770,11 +808,24 @@ def _read_pupil(ini_parser, ini_path, telescope):
         obscuration = 0.0 if obscuration is None else obscuration.value
         amplitude = ((radius <= 1) & (radius > obscuration)).astype(float)
     else:
-        amplitude = load_map(pupil_path)
+        amplitude, pupil_file_key = load_map(pupil_path)
     if apodizer_path is not None:
-        amplitude *= load_map(apodizer_path)
-    science_ncpa = None if opd_path is None else load_map(opd_path) * u.nm
-    return Pupil(amplitude=amplitude, pitch=pitch, science_ncpa=science_ncpa)
+        apodizer, apodizer_file_key = load_map(apodizer_path, hash_file=pupil_file_key is not None)
+        amplitude *= apodizer
+    science_ncpa = None
+    if opd_path is not None:
+        opd, ncpa_file_key = load_map(opd_path)
+        science_ncpa = opd * u.nm
+
+    pupil = Pupil(amplitude=amplitude, pitch=pitch, science_ncpa=science_ncpa)
+    if pupil_file_key is None:
+        sampling_key = _cache_key(pupil.amplitude, pitch, angle)
+    else:
+        sampling_key = _cache_key(pupil_file_key, apodizer_file_key, side, pitch, angle)
+    object.__setattr__(pupil, "_sampling_cache_key", sampling_key)
+    if ncpa_file_key is not None:
+        object.__setattr__(pupil, "_science_ncpa_cache_key", ncpa_file_key)
+    return pupil
 
 
 def _scalar(ini, section, key, unit):

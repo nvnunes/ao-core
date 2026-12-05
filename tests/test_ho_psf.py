@@ -6,6 +6,7 @@ import pytest
 from astropy import units as u
 from astropy.io import fits
 
+from ao_core.models._cache_keys import CacheKeys
 from ao_core.models.config import (
     AtmosphereConfig,
     DeformableMirrorConfig,
@@ -145,6 +146,155 @@ def corrected_config(config, monkeypatch):
     )
 
 
+
+
+@pytest.mark.parametrize(
+    ("seed_backend", "read_backend", "precision"),
+    [("cpu", "cpu", "float64"), ("cpu", "mps", "float32"), ("mps", "cpu", "float32")],
+)
+def test_full_optics_seeded_by_prediction_are_reused_at_another_point(
+    corrected_config, tmp_path, monkeypatch, request, seed_backend, read_backend, precision,
+):
+    from ao_core.models import DiskCache, DiskCachePath
+
+    if "mps" in (seed_backend, read_backend):
+        request.getfixturevalue("mps_device")
+
+    persistent = DiskCachePath(path=tmp_path / "persistent", max_disk_bytes=500_000_000, retention="warmup")
+    working = DiskCachePath(path=tmp_path / "working", max_disk_bytes=500_000_000, retention="lru")
+    seed_config = replace(
+        corrected_config,
+        science_sources=SourceConfig(directions=[[0, 0]] * u.arcsec, wavelengths=[1.6] * u.um),
+    )
+    field_config = replace(
+        seed_config,
+        science_sources=SourceConfig(directions=[[10, -5]] * u.arcsec, wavelengths=[1.6] * u.um),
+    )
+    seed_request = HoPsfRequest(config=seed_config)
+    prediction_request = HoPsfRequest(config=field_config)
+    reader = HoPsfModel(backend=read_backend, precision=precision)
+    expected = reader.predict(prediction_request)
+    seed = DiskCache(paths=(persistent,), max_bytes=0)
+    writer = HoPsfModel(backend=seed_backend, precision=precision, cache=seed)
+    seeded = writer.predict(seed_request)
+    assert len(list(persistent.path.glob("*.prepared"))) == 2
+
+    def unexpected_preparation(*args, **kwargs):
+        raise AssertionError("Fresh cache should load the seeded optics")
+
+    monkeypatch.setattr(HoPsfModel, "_prepare_full", unexpected_preparation)
+    readonly = replace(persistent, retention="readonly", max_disk_bytes=None)
+    cache = DiskCache(paths=(readonly, working))
+    reader = HoPsfModel(backend=read_backend, precision=precision, cache=cache)
+    actual = reader.predict(prediction_request)
+    assert actual.full_flux == expected.full_flux
+    if read_backend == "mps":
+        np.testing.assert_allclose(
+            actual.psfs, expected.psfs, rtol=0, atol=1e-8 * expected.full_flux,
+        )
+    else:
+        np.testing.assert_array_equal(actual.psfs, expected.psfs)
+    assert cache.disk_size_bytes == 0
+
+    def unexpected_render(*args, **kwargs):
+        raise AssertionError("The stored image should be reusable across backends")
+
+    monkeypatch.setattr(HoPsfModel, "_render_images", unexpected_render)
+    hit = reader.predict(seed_request)
+    np.testing.assert_array_equal(hit.psfs, seeded.psfs)
+    assert hit.full_flux == seeded.full_flux
+
+
+def test_calculated_ho_cache_renders_only_missing_points(corrected_config, monkeypatch, tmp_path):
+    from ao_core.models import DiskCache, DiskCachePath
+    from ao_core.models.config import NaturalGuideStar
+
+    config = corrected_config
+    points = [[10, -5], [0, 0], [-3, 7], [5, 5]] * u.arcsec
+    asterism = (NaturalGuideStar(position=[20, 5] * u.arcsec, flux=100 * u.photon / u.s),)
+
+    def request(rows, *, ngs=(), wavelength=1.6):
+        sources = SourceConfig(directions=points[rows], wavelengths=[wavelength] * u.um)
+        return HoPsfRequest(config=replace(config, science_sources=sources, ngs=ngs))
+
+    first_request = request([0, 1])
+    next_request = request([1, 2, 3, 1], ngs=asterism)
+    other_wave = request([1], wavelength=1.8)
+    reference = HoPsfModel().predict(next_request)
+
+    render = HoPsfModel._render_images
+    rendered = []
+
+    def record_render(model, config, *args):
+        rendered.append(config.science_sources.directions.to_value(u.arcsec).tolist())
+        return render(model, config, *args)
+
+    monkeypatch.setattr(HoPsfModel, "_render_images", record_render)
+    persistent = DiskCachePath(path=tmp_path / "warmed", retention="warmup", max_disk_bytes=500_000_000)
+    writer = DiskCache(paths=(persistent,), max_bytes=0)
+    first = HoPsfModel(cache=writer).predict(first_request)
+    readonly = replace(persistent, retention="readonly", max_disk_bytes=None)
+    working = DiskCachePath(path=tmp_path / "working", retention="lru", max_disk_bytes=500_000_000)
+    cache = DiskCache(paths=(readonly, working))
+    result = HoPsfModel(cache=cache).predict(next_request)
+    HoPsfModel(cache=cache).predict(other_wave)
+    HoPsfModel(cache=cache, precision="float32").predict(first_request)
+    assert rendered == [
+        points[[0, 1]].value.tolist(),
+        points[[2, 3]].value.tolist(),
+        points[[1]].value.tolist(),
+        points[[0, 1]].value.tolist(),
+    ]
+    np.testing.assert_array_equal(result.positions, next_request.config.science_sources.directions)
+    np.testing.assert_array_equal(result.psfs[[0, 3]], np.broadcast_to(first.psfs[1], (2, *first.psfs.shape[1:])))
+    np.testing.assert_allclose(result.psfs, reference.psfs, rtol=1e-12, atol=1e-12)
+    assert result.full_flux == first.full_flux == reference.full_flux
+    assert not result.psfs.flags.writeable
+
+    matched_clock = replace(
+        next_request.config.residual_high_order_loop, frame_rate=config.high_order_loop.frame_rate,
+    )
+    compatible = replace(next_request.config, residual_high_order_loop=matched_clock)
+    assert compatible._cache_keys.science_control == next_request.config._cache_keys.science_control
+    assert compatible._cache_keys.science_imaging == next_request.config._cache_keys.science_imaging
+    repeated = HoPsfModel(cache=cache).predict(HoPsfRequest(config=compatible))
+    np.testing.assert_array_equal(repeated.psfs, result.psfs)
+    assert len(rendered) == 5
+    assert rendered[-1] == points[[2, 3]].value.tolist()
+    assert cache.disk_size_bytes == 0
+
+    bad_clock = replace(matched_clock, frame_rate=2 * matched_clock.frame_rate)
+    incompatible = replace(next_request.config, residual_high_order_loop=bad_clock)
+    with pytest.raises(ValueError, match="common high-order loop frame rate"):
+        HoPsfModel(cache=cache).predict(HoPsfRequest(config=incompatible))
+
+
+def test_science_ho_callback_bypasses_calculated_image_cache(config, monkeypatch):
+    from ao_core.models import RamCache
+
+    model = HoPsfModel(cache=RamCache())
+    request = HoPsfRequest(config=config)
+    calculated = model.predict(request)
+    before = model._cache.size_bytes
+    calls = []
+
+    def unexpected_render(*args):
+        raise AssertionError("Supplied science PSFs bypass calculated rendering")
+
+    monkeypatch.setattr(HoPsfModel, "_render_images", unexpected_render)
+
+    def provider(**kwargs):
+        calls.append(kwargs)
+        return replace(calculated, psfs=2 * calculated.psfs, full_flux=2 * calculated.full_flux)
+
+    for _ in range(2):
+        supplied = model._predict(request, provider=provider)
+        np.testing.assert_array_equal(supplied.psfs, 2 * calculated.psfs)
+        assert supplied.full_flux == 2 * calculated.full_flux
+    assert len(calls) == 2
+    assert model._cache.size_bytes == before
+
+
 def test_full_ho_ignores_azimuth_at_field_centre(corrected_config):
     model = HoPsfModel(model="full")
 
@@ -213,6 +363,234 @@ def test_calculated_guide_sampling_is_independent_of_science_optics(calculated_g
     )
 
 
+def test_lo_geometry_reuses_optics_across_guide_measurement_settings(
+    calculated_guide_config, monkeypatch, tmp_path,
+):
+    from ao_core.models import DiskCache, DiskCachePath
+    from ao_core.models.lo import (
+        LoBlurModel,
+        LoBlurRequest,
+        LoSensingSettings,
+        _analytical,
+    )
+
+    config = calculated_guide_config
+    settings = LoSensingSettings(noise_model="gaussian")
+    request = LoBlurRequest(config=config, settings=settings)
+    persistent = DiskCachePath(path=tmp_path / "warmed", retention="warmup", max_disk_bytes=500_000_000)
+    seed = DiskCache(paths=(persistent,), max_bytes=0)
+    expected = LoBlurModel(model="reduced", precision="float32", cache=seed).predict(request)
+    readonly = replace(persistent, retention="readonly", max_disk_bytes=None)
+    cache = DiskCache(paths=(readonly,))
+    keys = CacheKeys(config._cache_keys, "reduced", "float32")
+    geometry = _analytical.prepare_analytical_geometry(config, cache, keys)
+
+    changed_detector = replace(config.low_order_detector, read_noise=2 * u.electron, threshold=1 * u.electron)
+    changed_pupil = replace(config.pupil, static_opd=np.eye(len(config.pupil.amplitude)) * u.nm)
+    changed_mirrors = (config.mirrors[0], replace(config.mirrors[1], pitch=0.9 * u.m))
+    changed = replace(config, pupil=changed_pupil, mirrors=changed_mirrors)
+    changed_keys = CacheKeys(changed._cache_keys, "reduced", "float32")
+    assert _analytical.prepare_analytical_geometry(changed, cache, changed_keys) is geometry
+    assert config._cache_keys.ho_control == changed._cache_keys.ho_control
+
+    def unexpected_solve(*args):
+        raise AssertionError("The selected guide inputs should hit the warmup cache")
+
+    with monkeypatch.context() as patches:
+        patches.setattr(_analytical, "_solve_guides", unexpected_solve)
+        warm = LoBlurModel(model="reduced", backend="mps", precision="float32", cache=cache).predict(request)
+    np.testing.assert_array_equal(warm.residual_covariance.total, expected.residual_covariance.total)
+
+    changed_wfs = replace(config, low_order_detector=changed_detector)
+    assert changed_wfs._cache_keys.ngs_wfs != config._cache_keys.ngs_wfs
+    assert changed_wfs._cache_keys.lo_control != config._cache_keys.lo_control
+    assert changed_wfs._cache_keys.science_control == config._cache_keys.science_control
+    assert changed_wfs._cache_keys.science_imaging == config._cache_keys.science_imaging
+    changed_request = replace(
+        request,
+        config=changed_wfs,
+        settings=replace(settings, one_ngs_displacements=(0, 10, 20)),
+    )
+    changed_result = LoBlurModel(model="reduced", precision="float32", cache=cache).predict(changed_request)
+    cold = LoBlurModel(model="reduced", precision="float32").predict(changed_request)
+    np.testing.assert_array_equal(changed_result.residual_covariance.total, cold.residual_covariance.total)
+    assert not np.array_equal(expected.residual_covariance.command_noise, cold.residual_covariance.command_noise)
+
+
+def test_cache_configuration_groups(calculated_guide_config):
+    from ao_core.models.ho import MirrorGeometry
+
+    config = calculated_guide_config
+    pointing = config.with_updates(zenith_angle=30 * u.deg)
+    assert pointing._cache_keys.ho_control != config._cache_keys.ho_control
+    assert pointing._cache_keys.ho_imaging == config._cache_keys.ho_imaging
+    assert pointing._cache_keys.lo_control != config._cache_keys.lo_control
+
+    sources = replace(
+        config.science_sources, directions=[[5, -3]] * u.arcsec, wavelengths=[2.2] * u.um,
+    )
+    other_field = config._with_prediction_axes(science_sources=sources, ngs=())
+    assert other_field._cache_keys is config._cache_keys
+    assert other_field._cache_keys.science_control == config._cache_keys.science_control
+    assert other_field._cache_keys.science_imaging == config._cache_keys.science_imaging
+    assert other_field._cache_keys.ngs_wfs == config._cache_keys.ngs_wfs
+    assert other_field._cache_keys.ho_control == config._cache_keys.ho_control
+    assert other_field._cache_keys.ho_imaging == config._cache_keys.ho_imaging
+    assert other_field._cache_keys.lo_control == config._cache_keys.lo_control
+
+    axes = [-1, 1] * u.m
+    mirror = MirrorGeometry(
+        actuator_axis=axes, valid_mask=np.ones((2, 2), dtype=bool),
+        pupil_x=axes, pupil_y=axes,
+    )
+    calibrated = replace(config, mirror_geometries=(mirror, None))
+    assert calibrated._cache_keys.ho_control != config._cache_keys.ho_control
+    assert calibrated._cache_keys.ho_imaging == config._cache_keys.ho_imaging
+    assert calibrated._cache_keys.lo_control != config._cache_keys.lo_control
+
+
+def test_residual_coma_cache_uses_the_fitted_loop(calculated_guide_config, monkeypatch):
+    from ao_core.models import RamCache
+    from ao_core.models.control import FixedGainIntegrator
+    from ao_core.models.lo import _analytical
+
+    config = calculated_guide_config
+    loop = config.low_order_loop
+    nominal = FixedGainIntegrator(
+        gain=float(loop.gain.value), delay=int(loop.delay_frames), frame_rate=loop.frame_rate,
+    )
+    fitted = replace(nominal, gain=0.375)
+    cache = RamCache()
+    monkeypatch.setattr(_analytical, "_prepare_residual_coma", lambda config, controller, optical: controller)
+
+    assert config._cache_keys.lo_loop(nominal) == config._cache_keys.lo_loop()
+
+    def prepare(config, controller, precision="float64"):
+        keys = CacheKeys(config._cache_keys, "full", precision)
+        key = keys.residual_coma(controller=controller)
+        return _analytical.prepare_residual_coma(config, controller, None, cache, key)
+
+    assert prepare(config, nominal) is nominal
+    assert prepare(config, fitted) is fitted
+
+    revised = replace(config, low_order_loop=replace(loop, gain=0.375 * u.one))
+    assert prepare(revised, replace(fitted)) is fitted
+    single_precision = replace(fitted, dtype=np.float32)
+    assert prepare(config, single_precision, precision="float32") is fitted
+
+
+def test_guide_cache_reuses_interpolated_spots_across_ho_models(
+    calculated_guide_config, monkeypatch, tmp_path,
+):
+    from ao_core.models import DiskCache, DiskCachePath
+    from ao_core.models.ho import HoPsfPrediction
+    from ao_core.models.lo import LoBlurModel, LoBlurRequest, LoSensingSettings
+    from ao_core.stats import PsfMetadata
+
+    config = calculated_guide_config
+    axis = np.arange(-16, 17)
+    image = np.exp(-(axis[:, None] ** 2 + axis ** 2) / (2 * 3 ** 2))
+    calls = []
+
+    def lookup(*, wavelength, ngs_positions):
+        calls.append(lookup.cache_identity)
+        return HoPsfPrediction(
+            positions=ngs_positions, psfs=(image / image.sum())[None], full_flux=1.0,
+            metadata=PsfMetadata(
+                wavelength=wavelength, pixel_scale=9 * u.mas, tel_diameter=config.telescope.diameter,
+                tel_pupil=config.pupil.amplitude * u.one,
+            ),
+        )
+
+    lookup.cache_identity = ("guide_library", 1)
+    request = LoBlurRequest(config=config, settings=LoSensingSettings(noise_model="gaussian"), ngs_ho=lookup)
+    path = DiskCachePath(path=tmp_path / "warmed", retention="warmup", max_disk_bytes=500_000_000)
+    cache = DiskCache(paths=(path,), max_bytes=0)
+    first = LoBlurModel(model="reduced", cache=cache).predict(request)
+    full = LoBlurModel(model="full", cache=cache)
+    second = full.predict(request)
+    assert calls == [("guide_library", 1)]
+    np.testing.assert_array_equal(first.residual_covariance.total, second.residual_covariance.total)
+
+    explicit = replace(request.settings, reconstructor_noise_covariance=np.eye(2) * u.mas**2)
+    assert explicit._ngs_sensing_offsets_key == request.settings._ngs_sensing_offsets_key
+    get_or_compute = cache.get_or_compute
+
+    def geometry_only(key, *args, **kwargs):
+        assert key[0] == "lo_geometry"
+        return get_or_compute(key, *args, **kwargs)
+
+    with monkeypatch.context() as patches:
+        patches.setattr(cache, "get_or_compute", geometry_only)
+        full.predict(replace(request, settings=explicit))
+    assert calls == [("guide_library", 1), ("guide_library", 1)]
+
+    lookup.cache_identity = ("guide_library", 2)
+    full.predict(request)
+    assert calls == [("guide_library", 1), ("guide_library", 1), ("guide_library", 2)]
+
+
+def test_guide_solution_cache_requires_ngs_lookup_identity(calculated_guide_config):
+    from ao_core.models import FullPsfInputs, FullPsfModel, FullPsfRequest, RamCache
+    from ao_core.models.ho import HoPsfPrediction
+    from ao_core.models.lo import LoBlurModel, LoBlurRequest
+    from ao_core.stats import PsfMetadata
+
+    config = calculated_guide_config
+    axis = np.arange(-16, 17)
+    image = np.exp(-(axis[:, None] ** 2 + axis ** 2) / (2 * 3 ** 2))
+
+    def lookup(*, wavelength, ngs_positions):
+        return HoPsfPrediction(
+            positions=ngs_positions,
+            psfs=(image / image.sum())[None],
+            full_flux=1.0,
+            metadata=PsfMetadata(
+                wavelength=wavelength, pixel_scale=9 * u.mas, tel_diameter=config.telescope.diameter,
+                tel_pupil=config.pupil.amplitude * u.one,
+            ),
+        )
+
+    request = LoBlurRequest(config=config, ngs_ho=lookup)
+    LoBlurModel(model="reduced").predict(request)
+    with pytest.raises(ValueError, match="NGS HO lookup requires cache_identity"):
+        LoBlurModel(model="reduced", cache=RamCache()).predict(request)
+    with pytest.raises(ValueError, match="NGS HO lookup requires cache_identity"):
+        FullPsfModel(model="reduced", cache=RamCache()).predict(
+            FullPsfRequest(config=config), inputs=FullPsfInputs(ngs_ho=lookup),
+        )
+
+
+def test_modal_cache_keys_use_the_effective_grid_for_each_calculation(calculated_guide_config, tmp_path):
+    from ao_core.models import DiskCache, DiskCachePath
+
+    config = calculated_guide_config
+    settings = config.sampling_uncertainty_model
+    full_change = replace(config, sampling_uncertainty_model=replace(settings, full_zernike_radial_order=7))
+    reduced_change = replace(config, sampling_uncertainty_model=replace(settings, reduced_zernike_radial_order=7))
+    side, period, metadata = HoPsfModel._science_layout(config)
+    wave = metadata.wavelength.to_value(u.m)
+    keys32 = CacheKeys(config._cache_keys, "reduced", "float32")
+    persistent = DiskCachePath(path=tmp_path / "warmed", retention="warmup", max_disk_bytes=500_000_000)
+    seed = HoPsfModel(model="reduced", precision="float32", cache=DiskCache(paths=(persistent,), max_bytes=0))
+    seed._prepare_reduced(config, period, wave, side, keys32)
+    readonly = replace(persistent, retention="readonly", max_disk_bytes=None)
+    cache = DiskCache(paths=(readonly,))
+    cpu32 = HoPsfModel(model="reduced", precision="float32", cache=cache)
+    cpu64 = HoPsfModel(model="reduced", precision="float64", cache=cache)
+    keys64 = CacheKeys(full_change._cache_keys, "reduced", "float64")
+    changed_keys = CacheKeys(reduced_change._cache_keys, "reduced", "float32")
+    reduced = cpu32._prepare_reduced(config, period, wave, side, keys32)
+    assert cpu64._prepare_reduced(full_change, period, wave, side, keys64) is reduced
+    assert cpu32._prepare_reduced(reduced_change, period, wave, side, changed_keys) is not reduced
+    assert cpu32._prepare_reduced(config, None, wave, None, keys32) is not reduced
+    keys = config._cache_keys
+    assert reduced_change._cache_keys.model_grid("full") == keys.model_grid("full")
+    assert reduced_change._cache_keys.model_grid("reduced") != keys.model_grid("reduced")
+    assert full_change._cache_keys.model_grid("full") != keys.model_grid("full")
+    assert full_change._cache_keys.model_grid("reduced") == keys.model_grid("reduced")
+
+
 @pytest.mark.parametrize("use_cache", [False, True])
 def test_calculated_lo_requires_a_pupil(calculated_guide_config, use_cache):
     from ao_core.models import RamCache
@@ -252,12 +630,15 @@ def test_full_psf_reuses_preparation_across_calls(calculated_guide_config, monke
     cache = RamCache()
     cold = FullPsfModel(model=variant, cache=cache).predict(request, include_uncertainty=True)[0][0]
     assert 0 < cache.size_bytes <= cache.max_bytes
+    entries = {key[0] for _, key in cache._entries}
+    assert "ngs_optics" in entries
+    assert entries.isdisjoint({"science_optics", "science_ho_psf", "ngs_ho_psf"})
     before = cache.size_bytes
     # Fresh model and fresh request records share by physical value.
     warm = FullPsfModel(model=variant, cache=cache).predict(
         replace(request, cases=(replace(case),)), include_uncertainty=True,
     )[0][0]
-    assert len(solves) == 2
+    assert len(solves) == 3
     assert cache.size_bytes == before
     for result in (cold, warm):
         np.testing.assert_array_equal(result.psfs, reference.psfs)
@@ -270,7 +651,7 @@ def test_full_psf_reuses_preparation_across_calls(calculated_guide_config, monke
     FullPsfModel(model=variant, cache=cache).predict(
         replace(request, cases=(changed,)), include_uncertainty=False,
     )
-    assert len(solves) == 3
+    assert len(solves) == 4
 
     if variant == "reduced":
         sampling = config.sampling_uncertainty_model
@@ -282,14 +663,116 @@ def test_full_psf_reuses_preparation_across_calls(calculated_guide_config, monke
         )
         changed_request = replace(request, config=changed_config)
         changed = FullPsfModel(model=variant, cache=cache).predict(changed_request)[0][0]
-        assert len(solves) == 4
+        assert len(solves) == 5
         expected = FullPsfModel(model=variant).predict(changed_request)[0][0]
         np.testing.assert_array_equal(changed.psfs, expected.psfs)
 
 
 @pytest.mark.parametrize("variant", ["reduced", "full"])
-def test_full_psf_reloads_preparation_from_disk(calculated_guide_config, monkeypatch, tmp_path, variant):
-    from ao_core.models import DiskCache, FullPsfCase, FullPsfModel, FullPsfRequest
+@pytest.mark.parametrize("use_cache", [False, True])
+def test_batch_renders_shared_guide_position_once(calculated_guide_config, monkeypatch, variant, use_cache):
+    from ao_core.models import (
+        FullPsfCase,
+        FullPsfModel,
+        FullPsfOutput,
+        FullPsfRequest,
+        RamCache,
+    )
+    from ao_core.models.lo import LoSensingSettings
+
+    config = replace(
+        calculated_guide_config,
+        atmosphere=replace(calculated_guide_config.atmosphere, fried_parameter=0.5 * u.m),
+        low_order_detector=replace(calculated_guide_config.low_order_detector, field_of_view=25 * u.pix),
+        science_detector=replace(calculated_guide_config.science_detector, field_of_view=48 * u.pix),
+    )
+    shared = config.ngs[0]
+    first = replace(shared, position=[0, 0] * u.arcsec)
+    second = replace(shared, position=[-6, 8] * u.arcsec)
+    brighter = replace(shared, flux=shared.flux * 1.5)
+    case = FullPsfCase(
+        asterism=(shared, first), science_positions=config.science_sources.directions[[0]],
+        wavelengths=config.science_sources.wavelengths,
+    )
+    cases = (case, replace(case, asterism=(second, brighter)))
+    request = FullPsfRequest(
+        config=config, cases=cases, lo_settings=LoSensingSettings(noise_model="gaussian"),
+    )
+    outputs = (FullPsfOutput.LO_DIAGNOSTICS,)
+    cache = RamCache() if use_cache else None
+    model = FullPsfModel(model=variant, cache=cache)
+    references = [
+        model.predict(replace(request, cases=(item,)), requested_outputs=outputs)[0][0]
+        for item in cases
+    ]
+    renders = []
+    render_images = HoPsfModel._render_images
+
+    def record_guide_images(self, config, *args):
+        if self._guide_images:
+            renders.append(config.science_sources.directions.to_value(u.arcsec))
+        return render_images(self, config, *args)
+
+    monkeypatch.setattr(HoPsfModel, "_render_images", record_guide_images)
+    batch = model.predict(request, requested_outputs=outputs)
+    assert len(renders) == 1
+    np.testing.assert_array_equal(renders[0], [[6, -8], [0, 0], [-6, 8]])
+    for (prediction,), reference in zip(batch, references, strict=True):
+        np.testing.assert_array_equal(prediction.psfs, reference.psfs)
+        assert prediction.full_flux == reference.full_flux
+        actual = prediction.lo_diagnostics.sensing
+        expected = reference.lo_diagnostics.sensing
+        np.testing.assert_array_equal(actual.psfs, expected.psfs)
+        np.testing.assert_array_equal(actual.photons_per_frame, expected.photons_per_frame)
+        np.testing.assert_array_equal(actual.gains, expected.gains)
+        np.testing.assert_array_equal(actual.variances, expected.variances)
+    assert batch[0][0].lo_diagnostics.sensing.psfs[0] is batch[1][0].lo_diagnostics.sensing.psfs[1]
+    assert batch[0][0].lo_diagnostics.sensing.photons_per_frame[0] != batch[1][0].lo_diagnostics.sensing.photons_per_frame[1]
+
+
+def test_guide_psfs_reuse_normalized_cache_pixels(corrected_config, monkeypatch, tmp_path):
+    from ao_core.models import DiskCache, DiskCachePath
+
+    config = corrected_config
+    points = tuple(map(tuple, config.science_sources.directions.to_value(u.arcsec)))
+    keys = CacheKeys(config._cache_keys, "full", "float64")
+    path = DiskCachePath(path=tmp_path, retention="warmup", max_disk_bytes=1_000_000)
+    writer = DiskCache(paths=(path,))
+    renders = []
+
+    def render(self, config, *args):
+        renders.append(None)
+        return np.full((len(points), 3, 3), 0.125), 2.0
+
+    monkeypatch.setattr(HoPsfModel, "_render_images", render)
+    warmup = HoPsfModel._for_guides("full", "cpu", "float64", writer)
+    seeded = warmup._predict_guide_images(config, keys)
+    reader = DiskCache(paths=(replace(path, retention="readonly", max_disk_bytes=None),))
+    model = HoPsfModel._for_guides("full", "cpu", "float64", reader)
+    loaded = model._predict_guide_images(config, keys)
+    for point, expected, image in zip(points, seeded, loaded, strict=True):
+        entry = ("warmup_only", keys.ngs_ho_psf(ngs=point))
+        cached_image, full_flux = reader._get(entry)
+        assert image is cached_image
+        assert full_flux == 1.0
+        assert not image.flags.writeable
+        np.testing.assert_array_equal(image, expected)
+        np.testing.assert_array_equal(image, np.full((3, 3), 0.0625))
+    assert len(renders) == 1
+
+
+@pytest.mark.parametrize(("variant", "supplied_science"), [("reduced", False), ("reduced", True), ("full", False)])
+def test_full_psf_reloads_preparation_from_disk(
+    calculated_guide_config, monkeypatch, tmp_path, variant, supplied_science,
+):
+    from ao_core.models import (
+        DiskCache,
+        DiskCachePath,
+        FullPsfCase,
+        FullPsfInputs,
+        FullPsfModel,
+        FullPsfRequest,
+    )
     from ao_core.models._pupil_sampling import PupilSampling
     from ao_core.models.ho import _reduced
     from ao_core.models.lo import LoSensingSettings, _analytical
@@ -303,8 +786,26 @@ def test_full_psf_reloads_preparation_from_disk(calculated_guide_config, monkeyp
     request = FullPsfRequest(
         config=config, cases=(case,), lo_settings=LoSensingSettings(noise_model="gaussian"),
     )
-    first = DiskCache(tmp_path, max_disk_bytes=2_000_000_000, max_bytes=0)
-    result = FullPsfModel(model=variant, cache=first).predict(request, include_uncertainty=True)[0][0]
+    ho_config = replace(
+        config, science_sources=replace(config.science_sources, directions=case.science_positions),
+    )
+    if supplied_science:
+        image = HoPsfModel(model=variant).predict(HoPsfRequest(config=ho_config))
+
+        def science_lookup(*, wavelength, science_positions):
+            assert wavelength == image.metadata.wavelength
+            np.testing.assert_array_equal(science_positions, image.positions)
+            return image
+
+        inputs = FullPsfInputs(science_ho=science_lookup)
+    else:
+        inputs = FullPsfInputs()
+
+    persistent = DiskCachePath(path=tmp_path / "warmed", retention="warmup", max_disk_bytes=2_000_000_000)
+    first = DiskCache(paths=(persistent,), max_bytes=0)
+    result = FullPsfModel(model=variant, cache=first).predict(
+        request, inputs=inputs, include_uncertainty=True,
+    )[0][0]
     assert first.size_bytes == 0
     assert first.disk_size_bytes > 0
 
@@ -313,18 +814,94 @@ def test_full_psf_reloads_preparation_from_disk(calculated_guide_config, monkeyp
 
     monkeypatch.setattr(_analytical, "_prepare_analytical_geometry", unexpected)
     monkeypatch.setattr(_analytical, "_solve_guides", unexpected)
+    monkeypatch.setattr(_analytical._AnalyticalLoCovariances, "filtered_covariances", unexpected)
+    monkeypatch.setattr(HoPsfModel, "_render_images", unexpected)
     if variant == "reduced":
         monkeypatch.setattr(_reduced, "prepare_reduced", unexpected)
+        monkeypatch.setattr(_reduced._PreparedReduced, "render", unexpected)
     else:
         monkeypatch.setattr(HoPsfModel, "_prepare_full", unexpected)
         monkeypatch.setattr(PupilSampling, "prepare", unexpected)
-    reader = DiskCache(tmp_path, max_disk_bytes=2_000_000_000, max_bytes=0)
-    warm = FullPsfModel(model=variant, cache=reader).predict(request, include_uncertainty=True)[0][0]
+    readonly = replace(persistent, retention="readonly", max_disk_bytes=None)
+    working = DiskCachePath(path=tmp_path / "working", retention="lru", max_disk_bytes=2_000_000_000)
+    reader = DiskCache(paths=(readonly, working))
+    warm = FullPsfModel(model=variant, cache=reader).predict(
+        request, inputs=inputs, include_uncertainty=True,
+    )[0][0]
     np.testing.assert_array_equal(warm.psfs, result.psfs)
+    if variant == "reduced" and not supplied_science:
+        # The streaming uncertainty path also seeds the ordinary HO image lookup.
+        image = HoPsfModel(model="reduced", cache=reader).predict(HoPsfRequest(config=ho_config))
+        np.testing.assert_array_equal(image.positions, case.science_positions)
+    else:
+        name = "sampling_optics" if supplied_science else "uncertainty_pupil"
+        policy, = (policy for policy, key in reader._entries if key[0] == name)
+        assert policy == "warmup_only"
+    if supplied_science:
+        longer_case = replace(case, exposures=[0.004] * u.s)
+        longer_request = replace(request, cases=(longer_case,))
+        longer = FullPsfModel(model=variant, cache=reader).predict(
+            longer_request, inputs=inputs, include_uncertainty=True,
+        )[0][0]
+        np.testing.assert_array_equal(longer.psfs, warm.psfs)
+    assert reader.disk_size_bytes == 0
     for name, metric in result.uncertainty.metrics.items():
         np.testing.assert_array_equal(warm.uncertainty.metrics[name].mean, metric.mean)
         np.testing.assert_array_equal(warm.uncertainty.metrics[name].variance, metric.variance)
         np.testing.assert_array_equal(warm.uncertainty.metrics[name].coefficient, metric.coefficient)
+
+
+def test_analytical_field_covariances_reuse_only_warmed_fields(
+    calculated_guide_config, monkeypatch, tmp_path,
+):
+    from ao_core.models import DiskCache, DiskCachePath
+    from ao_core.models.lo import LoBlurModel, LoBlurRequest, _analytical
+
+    config = calculated_guide_config
+    request = LoBlurRequest(config=config)
+    persistent = DiskCachePath(path=tmp_path / "warmed", retention="warmup", max_disk_bytes=500_000_000)
+    seed = DiskCache(paths=(persistent,), max_bytes=0)
+    expected = LoBlurModel(model="reduced", cache=seed).predict(request)
+    readonly = replace(persistent, retention="readonly", max_disk_bytes=None)
+    working = DiskCachePath(path=tmp_path / "working", retention="lru", max_disk_bytes=500_000_000)
+    cache = DiskCache(paths=(readonly, working))
+    model = LoBlurModel(model="reduced", cache=cache)
+    covariance_type = _analytical._AnalyticalLoCovariances
+    evaluate = covariance_type.filtered_covariances
+    calls = []
+
+    def record(*args, **kwargs):
+        calls.append(kwargs["error_breakdown"])
+        return evaluate(*args, **kwargs)
+
+    monkeypatch.setattr(covariance_type, "filtered_covariances", record)
+    new_wave = replace(config.science_sources, wavelengths=[2.2] * u.um)
+    warm = model.predict(replace(request, config=replace(config, science_sources=new_wave)))
+    np.testing.assert_array_equal(warm.residual_covariance.total, expected.residual_covariance.total)
+    assert not calls
+    before = cache.size_bytes
+
+    other_sources = SourceConfig(directions=[[5, -3]] * u.arcsec, wavelengths=new_wave.wavelengths)
+    other_field = replace(request, config=replace(config, science_sources=other_sources))
+    first = model.predict(other_field)
+    second = model.predict(other_field)
+    np.testing.assert_array_equal(first.residual_covariance.total, second.residual_covariance.total)
+    assert calls == [False, False]
+
+    get_or_compute = cache.get_or_compute
+
+    def without_field_cache(key, *args, **kwargs):
+        assert key[0] != "field_covariance"
+        return get_or_compute(key, *args, **kwargs)
+
+    with monkeypatch.context() as patches:
+        patches.setattr(cache, "get_or_compute", without_field_cache)
+        breakdown = model.predict(replace(request, error_breakdown=True))
+    assert breakdown.error_breakdown is not None
+    np.testing.assert_array_equal(breakdown.residual_covariance.total, expected.residual_covariance.total)
+    assert calls == [False, False, True]
+    assert cache.size_bytes == before
+    assert cache.disk_size_bytes == 0
 
 
 @pytest.mark.parametrize(
@@ -390,9 +967,9 @@ def test_full_psf_batch_reuses_calculated_asterism_and_orders_axes(
     blur_preparations = []
     prepare_blur = _full_psf_batch._prepare_science_blur
 
-    def record_blur(model, pixel_scale, image_shape, lo, retained):
+    def record_blur(model, pixel_scale, image_shape, lo, retained, **kwargs):
         blur_preparations.append(image_shape)
-        return prepare_blur(model, pixel_scale, image_shape, lo, retained)
+        return prepare_blur(model, pixel_scale, image_shape, lo, retained, **kwargs)
 
     previous_field = None
     fields = []
@@ -1461,7 +2038,30 @@ def test_decode_calibrated_ho_optics(tmp_path):
     np.testing.assert_array_equal(common.valid_mask, valid)
     assert common.fit_cutoff == 1e-4
     np.testing.assert_array_equal(science.pupil_x.to_value(u.m), coordinates)
-    np.testing.assert_array_equal(science.pupil_mask, np.pad(config.pupil.amplitude, 1))
+    np.testing.assert_array_equal(
+        science._tilt_fit_weights(config.pupil), np.pad(config.pupil.amplitude, 1),
+    )
+
+    with fits.open(tmp_path / "science.fits", mode="update") as hdus:
+        hdus[0].header["REVISION"] = 1
+    revised = load_ao_configuration(ini, decode=decode_ho_psf)
+    np.testing.assert_array_equal(
+        revised.mirror_geometries[1]._tilt_fit_weights(config.pupil),
+        science._tilt_fit_weights(config.pupil),
+    )
+    assert revised._cache_keys.science_control != config._cache_keys.science_control
+    assert revised._cache_keys.science_imaging == config._cache_keys.science_imaging
+
+    settings = ini.read_text()
+    ini.write_text(settings.replace("Resolution = 4", "Resolution = 4\nObscurationRatio = 0.5"))
+    changed_pupil = load_ao_configuration(ini, decode=decode_ho_psf)
+    assert changed_pupil._cache_keys.science_control == revised._cache_keys.science_control
+    assert changed_pupil._cache_keys.science_imaging == revised._cache_keys.science_imaging
+    assert changed_pupil._cache_keys.ho_control != revised._cache_keys.ho_control
+    assert not np.array_equal(
+        revised.mirror_geometries[1]._tilt_fit_weights(changed_pupil.pupil),
+        science._tilt_fit_weights(config.pupil),
+    )
 
 
 @pytest.mark.parametrize("sampling", ["resampled", "original_map"])

@@ -90,21 +90,18 @@ class RemainderQuadrature:
             - 2 * covariances[:, a, b]
         )
         absolute = np.abs(pair_weights) * np.exp(0.5 * structure)[:, None]
-        probability = np.mean(absolute / absolute.sum(axis=2)[:, :, None], axis=(0, 1))
+        probability = np.mean(absolute / absolute.sum(axis=2)[:, :, None], axis=(0, 1), dtype=np.float64)
         probability /= probability.sum()
         matrix = np.zeros(covariances.shape[1:])
         matrix[a, b] = probability
         marginal = matrix.sum(axis=1)
-        conditional = np.divide(
-            matrix,
-            marginal[:, None],
-            out=np.zeros_like(matrix),
-            where=marginal[:, None] > 0,
-        )
-        conditional_cdf = conditional.cumsum(axis=1)
-        conditional_cdf[:, -1] = 1
+        # Normalize each CDF by its accumulated total so zero-weight tails
+        # stay flat. Setting only the final bin to 1 can create a false pair.
+        conditional_cdf = matrix.cumsum(axis=1)
+        totals = conditional_cdf[:, -1:].copy()
+        np.divide(conditional_cdf, totals, out=conditional_cdf, where=totals > 0)
         marginal_cdf = marginal.cumsum()
-        marginal_cdf[-1] = 1
+        marginal_cdf /= marginal_cdf[-1]
         search = pair_search_tables(marginal_cdf, conditional_cdf)
         self.proposal = matrix
         self.search = search

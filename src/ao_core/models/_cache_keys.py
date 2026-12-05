@@ -1,0 +1,244 @@
+"""Configuration fingerprints and complete keys for prediction caches."""
+
+from dataclasses import InitVar, dataclass, field, replace
+from typing import Literal
+
+from astropy import units as u
+
+from ._physical_config import _lo_loop_key
+from .cache import CacheKey, _cache_key
+
+
+@dataclass(frozen=True)
+class _ConfigurationKeys:
+    ngs_wfs: bytes
+    _lo_loop: bytes
+    ho_imaging: bytes
+    science_imaging: bytes
+    _full_model_grid: bytes
+    _reduced_model_grid: bytes
+    ho_control: bytes
+    science_control: bytes
+    lo_control: bytes
+    ngs_ho: tuple | None = None
+    lookup_fourier_centroid_error: str | None = None
+
+    def lo_loop(self, controller=None) -> bytes:
+        if controller is None:
+            return self._lo_loop
+        return _lo_loop_key(controller.gain, controller.delay, controller.frame_rate)
+
+    def model_grid(self, mode: Literal["full", "reduced"]) -> bytes:
+        return self._full_model_grid if mode == "full" else self._reduced_model_grid
+
+    @classmethod
+    def from_config(cls, config):
+        from ._pupil_sampling import _full_sampling_minimum, _full_sampling_pupil
+        from .ho._reduced import _reduced_grid_key
+
+        telescope = config.telescope
+        telescope_key = _cache_key(
+            getattr(telescope, "diameter", None),
+            getattr(telescope, "obscuration_ratio", None),
+            getattr(telescope, "pupil_resolution", None),
+            getattr(config.pupil, "_sampling_cache_key", None),
+        )
+        atm_key = _cache_key(
+            config.atmosphere, getattr(telescope, "zenith_angle", None),
+            config.air_temperature, config.air_pressure, config.relative_humidity,
+            config.ciddor_compressibility,
+        )
+        common_geometry = config.mirror_geometries[0] if config.mirror_geometries else None
+        common_dm_key = _cache_key(
+            config.mirrors[:1], getattr(common_geometry, "_cache_fingerprint", None),
+        )
+        lgs = config.high_order_sources
+        lgs_key = _cache_key(
+            getattr(lgs, "height", None),
+            getattr(lgs, "directions", None),
+            getattr(lgs, "zenith", None),
+            getattr(lgs, "azimuth", None),
+            getattr(lgs, "magnitudes", None),
+            getattr(lgs, "magnitude_zeropoint", None),
+        )
+        lgs_wfs_key = _cache_key(
+            getattr(lgs, "wavelengths", None), config.high_order_lenslets,
+        )
+        ho_loop_key = _cache_key(config.high_order_loop)
+        ho_reconstruction_key = _cache_key(
+            config.fitting, config.inversion_floor, config.estimator_regularization,
+        )
+        lo_loop = config.low_order_loop
+        lo_loop_key = _lo_loop_key(
+            getattr(lo_loop, "gain", None),
+            getattr(lo_loop, "delay_frames", None),
+            getattr(lo_loop, "frame_rate", None),
+        )
+        ho_imaging_key = _cache_key(
+            getattr(config.pupil, "_common_opd_cache_key", None),
+            config.tilt_removal, config.static_opd_sampling,
+        )
+        science_dm_key = _cache_key(
+            config.mirrors[1:],
+            tuple(
+                getattr(geometry, "_cache_fingerprint", None)
+                for geometry in config.mirror_geometries[1:]
+            ),
+        )
+        science_command = config.residual_high_order_loop
+        science_command_key = _cache_key(
+            None if science_command is None else (science_command.gain, science_command.delay_frames),
+        )
+        science_detector = config.science_detector
+        science_imaging_key = _cache_key(
+            getattr(config.pupil, "_science_ncpa_cache_key", None),
+            getattr(science_detector, "pixel_scale", None),
+            getattr(science_detector, "field_of_view", None),
+            config.detector_origin,
+        )
+        guide_detector = config.low_order_detector
+        ngs_wfs_key = _cache_key(
+            getattr(config.low_order_sources, "wavelengths", None),
+            getattr(guide_detector, "pixel_scale", None),
+            getattr(guide_detector, "field_of_view", None),
+            getattr(guide_detector, "read_noise", None),
+            getattr(guide_detector, "threshold", None),
+        )
+        settings = config.sampling_uncertainty_model
+        full_model_grid_key = _cache_key(
+            _full_sampling_pupil(settings), _full_sampling_minimum(settings),
+        )
+        reduced_model_grid_key = _cache_key(_reduced_grid_key(settings))
+
+        ho_control_key = _cache_key(
+            atm_key, telescope_key, common_dm_key, lgs_key, lgs_wfs_key,
+            ho_loop_key, ho_reconstruction_key,
+        )
+        science_control_key = _cache_key(science_dm_key, science_command_key)
+        return cls(
+            ngs_wfs=ngs_wfs_key,
+            _lo_loop=lo_loop_key,
+            ho_imaging=ho_imaging_key,
+            science_imaging=science_imaging_key,
+            _full_model_grid=full_model_grid_key,
+            _reduced_model_grid=reduced_model_grid_key,
+            ho_control=ho_control_key,
+            science_control=science_control_key,
+            lo_control=_cache_key(ho_control_key, ngs_wfs_key, lo_loop_key),
+        )
+
+
+@dataclass(frozen=True)
+class CacheKeys:
+    """Bind the configuration, numerical settings and guide-image source for a prediction."""
+
+    keys: _ConfigurationKeys
+    ho_mode: Literal["full", "reduced"]
+    precision: Literal["float32", "float64"]
+    ngs_ho_lookup: InitVar[object | None] = None
+    fitted_lo_lookup: InitVar[object | None] = None
+    zenith_angle: float | None = field(init=False, default=None)
+
+    def __post_init__(self, ngs_ho_lookup, fitted_lo_lookup):
+        if ngs_ho_lookup is not None:
+            interpolate_ngs_ho = getattr(ngs_ho_lookup, "cache_identity", None)
+            if interpolate_ngs_ho is None:
+                raise ValueError("NGS HO lookup requires cache_identity for guide-solution caching")
+            ngs_ho = ("interpolated", interpolate_ngs_ho)
+        else:
+            numerical_keys = (
+                (self.precision,) if self.ho_mode == "full"
+                else (self.precision, self.keys.model_grid(self.ho_mode))
+            )
+            ngs_ho = ("calculated", self.keys.ho_control, self.keys.ho_imaging, *numerical_keys)
+        lookup_fourier_centroid_error = None
+        if getattr(fitted_lo_lookup, "calculation_dtype", None) == self.precision:
+            lookup_fourier_centroid_error = getattr(fitted_lo_lookup, "cache_identity", None)
+        if lookup_fourier_centroid_error is not None:
+            zenith_angle = float(fitted_lo_lookup.zenith.to_value(u.deg))
+            object.__setattr__(self, "zenith_angle", zenith_angle)
+        keys = replace(
+            self.keys, ngs_ho=ngs_ho,
+            lookup_fourier_centroid_error=lookup_fourier_centroid_error,
+        )
+        object.__setattr__(self, "keys", keys)
+
+    def science_optics(self, *, wavelength) -> CacheKey:
+        numerical_keys = self.precision if self.ho_mode == "full" else self.keys.model_grid(self.ho_mode)
+        return (
+            "science_optics",
+            self.keys.ho_control, self.keys.ho_imaging, self.keys.science_control, self.keys.science_imaging,
+            wavelength, numerical_keys,
+        )
+
+    def ngs_optics(self) -> CacheKey:
+        numerical_keys = self.precision if self.ho_mode == "full" else self.keys.model_grid(self.ho_mode)
+        return ("ngs_optics", self.keys.ho_control, self.keys.ho_imaging, self.keys.ngs_wfs, numerical_keys)
+
+    def sampling_optics(self, *, wavelength) -> CacheKey:
+        numerical_keys = self.keys.model_grid(self.ho_mode)
+        return (
+            "sampling_optics",
+            self.keys.ho_control, self.keys.ho_imaging, self.keys.science_control, self.keys.science_imaging,
+            wavelength, numerical_keys,
+        )
+
+    def science_ho_psf(self, *, wavelength, point=None) -> CacheKey:
+        axis_keys = (wavelength,) if point is None else (wavelength, point)
+        numerical_keys = (
+            (self.precision,) if self.ho_mode == "full" else (self.precision, self.keys.model_grid(self.ho_mode))
+        )
+        return (
+            "science_ho_psf",
+            self.keys.ho_control, self.keys.ho_imaging, self.keys.science_control, self.keys.science_imaging,
+            *axis_keys, *numerical_keys,
+        )
+
+    def ngs_ho_psf(self, *, ngs=None) -> CacheKey:
+        axis_keys = () if ngs is None else (ngs,)
+        numerical_keys = (
+            (self.precision,) if self.ho_mode == "full" else (self.precision, self.keys.model_grid(self.ho_mode))
+        )
+        return (
+            "ngs_ho_psf",
+            self.keys.ho_control, self.keys.ho_imaging, self.keys.ngs_wfs,
+            *axis_keys, *numerical_keys,
+        )
+
+    def lo_geometry(self) -> CacheKey:
+        return ("lo_geometry", self.keys.lo_control)
+
+    def guide_solution(self, *, asterism, ngs_sensing_offsets) -> CacheKey:
+        return (
+            "guide_solution",
+            self.keys.lo_control, self.keys.ngs_ho, asterism, ngs_sensing_offsets,
+        )
+
+    def field_covariance(self, *, asterism, ngs_sensing_offsets, points) -> CacheKey:
+        return (
+            "field_covariance",
+            self.keys.lo_control, self.keys.ngs_ho, asterism, ngs_sensing_offsets, points,
+        )
+
+    def residual_coma(self, *, controller) -> CacheKey:
+        return ("residual_coma", self.keys.ho_control, self.keys.lo_loop(controller))
+
+    def fourier_noise_otf(self, *, asterism, padded_side, pixel_scale) -> CacheKey:
+        return (
+            "fourier_noise_otf",
+            self.keys.lookup_fourier_centroid_error,
+            self.zenith_angle,
+            asterism,
+            padded_side,
+            pixel_scale,
+            self.precision,
+        )
+
+    def uncertainty_pupil(self, *, wavelength, max_exposure) -> CacheKey:
+        axis_keys = (wavelength, max_exposure)
+        numerical_keys = self.keys.model_grid(self.ho_mode)
+        return (
+            "uncertainty_pupil",
+            self.keys.ho_control, self.keys.ho_imaging, self.keys.science_control, self.keys.science_imaging,
+            self.keys.lo_loop(), numerical_keys, *axis_keys,
+        )

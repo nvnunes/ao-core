@@ -5,14 +5,16 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
+from functools import cached_property
 from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 from astropy import units as u
 from numpy.typing import DTypeLike, NDArray
 
-from .._units import validate_float_dtype
-from ..cache import RamCache
+from .._cache_keys import CacheKeys
+from .._units import _PhysicalRecord, _quantity, validate_float_dtype
+from ..cache import RamCache, _cache_key
 from ..control import (
     FixedGainIntegrator,
     TipTiltControl,
@@ -56,7 +58,7 @@ def centroid_noise_frames(num_ngs=None):
 
 
 @dataclass(frozen=True, kw_only=True)
-class LoSensingSettings:
+class LoSensingSettings(_PhysicalRecord):
     """Analytical sensing settings for `LoBlurModel`, independent of the PSF variant.
 
     Displacements are in mas. The optional design prior is in mas² with
@@ -70,6 +72,13 @@ class LoSensingSettings:
     reconstructor_noise_covariance: u.Quantity | None = None
     noise_model: Literal["gaussian", "sampled", "fourier"] | None = None
 
+    @cached_property
+    def _ngs_sensing_offsets_key(self):
+        return _cache_key(
+            self.one_ngs_displacements, self.multi_ngs_displacements,
+            self.reconstructor_noise_variance_multiplier,
+        )
+
     def __post_init__(self):
         multiplier = self.reconstructor_noise_variance_multiplier
         if not np.isfinite(multiplier) or multiplier <= 0:
@@ -80,6 +89,11 @@ class LoSensingSettings:
             )
         for name in ("one_ngs_displacements", "multi_ngs_displacements"):
             object.__setattr__(self, name, tuple(getattr(self, name)))
+        prior = self.reconstructor_noise_covariance
+        if prior is not None:
+            dtype = np.float32 if getattr(prior, "dtype", None) == np.float32 else np.float64
+            prior = _quantity(prior, u.mas**2, "reconstructor_noise_covariance", 2, dtype=dtype)
+            object.__setattr__(self, "reconstructor_noise_covariance", prior)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -160,8 +174,8 @@ class LoBlurModel:
         """Predict analytical LO displacement at the configured science directions.
 
         Reduced uses Gaussian displacement. Full samples centroid errors
-        through the solved feedback controller. A supplied cache retains
-        compatible geometry and guide-star solutions.
+        through the solved feedback controller. A supplied cache can reuse
+        compatible geometry, warmed guide solutions and warmed field covariances.
         Calculated guide images use the pupil, sensing wavelength and LO
         detector to set their sampling.
         """
@@ -215,10 +229,14 @@ class LoBlurModel:
         frame_rate = controller.dtype.type(config.low_order_loop.frame_rate.to_value(u.Hz))
         if controller.frame_rate.to_value(u.Hz) != frame_rate:
             raise ValueError("Sampling uncertainty requires the fitted LO controller frame rate")
+        key = None
+        if self.cache is not None:
+            cache_keys = CacheKeys(config._cache_keys, self.model, self.precision)
+            key = cache_keys.residual_coma(controller=controller)
         sampling = _LoSamplingInputs(
             control=control,
             coma=prepare_residual_coma(
-                config, controller, lambda: _prepare_lo_atmosphere_and_pupil(config), self.cache,
+                config, controller, lambda: _prepare_lo_atmosphere_and_pupil(config), self.cache, key,
             ),
             stars=guide.directions.to_value(u.arcsec),
             variances=fitted.sensing_variances,
@@ -229,18 +247,11 @@ class LoBlurModel:
     def _predict_analytical(self, request, *, requested_outputs):
         state = self._prepare_analytical(request)
         blur = self._analytical_blur_model(state)
-        blocks = state.covariances.filtered_covariances(
-            state.stars,
-            request.config.science_sources.directions.to_value(u.arcsec),
-            state.control.scalar_feedback.strengths,
+        terms, residual, error_breakdown = state.field_covariances(
+            blur, request.config.science_sources.directions.to_value(u.arcsec),
             error_breakdown=request.error_breakdown,
         )
-        result = blur.compute_blur(
-            control=state.control,
-            covariance_blocks=blocks,
-            sensing_variances=state.variances,
-            coma_responses=state.coma_responses,
-        )
+        result = blur._result_from_field_covariances(state.control, terms, residual, error_breakdown)
         if request.sensing_diagnostics:
             result = replace(result, sensing=state.sensing_diagnostics)
         sampling = (
@@ -248,16 +259,28 @@ class LoBlurModel:
         )
         return result, sampling
 
-    def _prepare_analytical(self, request, *, geometry=None, guide_model=None):
+    def _prepare_analytical(
+        self, request, *, geometry=None, guide_images=None, cache_keys=None, asterism_key=None,
+    ):
         from ._analytical import _PreparedAnalyticalLo
 
         config = request.config
         if config.science_sources is None or config.science_sources.directions is None:
             raise ValueError("LO blur requires science field directions")
+        if self.cache is not None and cache_keys is None:
+            ngs_ho_lookup = (
+                request.ngs_ho
+                if not request.sensing_diagnostics and request.settings.reconstructor_noise_covariance is None
+                else None
+            )
+            cache_keys = CacheKeys(
+                config._cache_keys, self.model, self.precision, ngs_ho_lookup=ngs_ho_lookup,
+            )
         return _PreparedAnalyticalLo(
             config, self.model, self.backend, self.precision,
             geometry=geometry, settings=request.settings, diagnostics=request.sensing_diagnostics,
-            guide_model=guide_model, ngs_ho=request.ngs_ho, cache=self.cache,
+            guide_images=guide_images, ngs_ho=request.ngs_ho, cache=self.cache,
+            cache_keys=cache_keys, asterism_key=asterism_key,
         )
 
     def _analytical_blur_model(self, state):
@@ -422,6 +445,9 @@ class LoBlurModel:
         terms, residual, error_breakdown = self._field_covariances(
             control, covariance_blocks, sensing_variances, coma_responses
         )
+        return self._result_from_field_covariances(control, terms, residual, error_breakdown)
+
+    def _result_from_field_covariances(self, control, terms, residual, error_breakdown):
         return self.Result(
             terms=terms,
             residual_covariance=residual,

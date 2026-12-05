@@ -22,6 +22,120 @@ Refresh the editable install after dependency or package metadata changes.
 
 Serve the documentation locally with `./.conda/bin/mkdocs serve`.
 
+## Prediction cache keys
+
+Use the coarsest meaningful configuration group that preserves reuse
+across predictions. Give each setting one home. Fingerprint the resolved
+groups once and reuse those fingerprints in compound keys across the batch.
+
+FITS pupils use the pupil and apodizer file fingerprints. Generated pupils
+use the resolved pixels after applying any apodizer. The telescope group
+includes the pupil sampling and rotation used to read the maps. The
+science imaging group uses the NCPA file fingerprint. DM preparation
+derives FITS tilt-fit weights from the pupil and mirror geometry. Arrays
+supplied through Python use their resolved values.
+
+### Configuration groups
+
+| Group | Inputs |
+| --- | --- |
+| `telescope` | Pupil diameter and obscuration, pupil sampling and rotation, pupil and apodizer fingerprints |
+| `atm` | Turbulence and wind profiles, outer scale, reference wavelength, zenith angle, air temperature, air pressure, relative humidity, and Ciddor compressibility |
+| `lgs` | LGS Cartesian directions, beacon height, supplied radial offsets and azimuths, and optional magnitudes and magnitude zeropoint |
+| `lgs_wfs` | LGS sensing wavelength and HO lenslet pitch, count, and grid offsets |
+| `ngs_wfs` | NGS sensing wavelength, LO detector pixel scale and window, read noise (`SigmaRON`), and centroid threshold (`ThresholdWCoG`) |
+| `common_dm` | Common DM prescription and calibration geometry |
+| `science_dm` | Second-stage DM settings and geometry file |
+| `ho_loop` | HO gain, frame rate, and delay |
+| `ho_reconstruction` | DM fitting directions and weights, tomographic inversion floor, and reconstructor regularization |
+| `lo_loop` | LO gain, frame rate, and delay |
+| `ho_imaging` | Common-path static OPD fingerprint, pupil tilt removal, and static OPD sampling mode |
+| `science_command` | Science DM command gain and delay |
+| `science_imaging` | Science-arm NCPA fingerprint and detector pixel scale, window width, and origin |
+| `ngs_sensing_offsets` | One-NGS and multi-NGS sensing offsets |
+| `model_grid` | Full uses the modal pupil size, Zernike order, and quadrature minimums. Reduced uses the modal and science pupil sizes, Zernike order, and quadrature counts. |
+
+### Product fingerprints
+
+| Key | Product |
+| --- | --- |
+| `lookup_fourier_centroid_error` | Fourier table file |
+| `interpolate_ngs_ho` | NGS HO image source file |
+
+Hybrid updates the fitted products as one bundle. The Fourier table file's
+fingerprint identifies that bundle for noise OTF caching. The key also uses
+the bound zenith angle in degrees, ordered asterism, padded FFT side, science
+pixel scale in mas and prediction precision. The cache applies when the
+fitted provider uses the prediction precision.
+
+### Compound keys
+
+| Key | Composition |
+| --- | --- |
+| `ho_control` | `atm`, `telescope`, `common_dm`, `lgs`, `lgs_wfs`, `ho_loop`, `ho_reconstruction` |
+| `lo_control` | `ho_control`, `ngs_wfs`, `lo_loop` |
+| `science_control` | `science_dm`, `science_command` |
+
+Science optics cache keys include `ho_control` for pupil sampling and
+rotation. Full uncertainty pupil preparation uses `model_grid` for the grid
+settings and `lo_loop` for cadence. Grouping the loop settings means a gain
+or delay change also invalidates that preparation.
+
+### Request axes
+
+Exposure duration, science field point, asterism, and science wavelength
+can vary within a batch. Configuration groups hold the inputs fixed across
+these axes. Compute each axis key where the request resolves it and use
+the individual value or ordered sequence the calculation consumes.
+
+A field point is its Cartesian `(x, y)` offset in arcseconds, with
+`(0, 0)` on axis. An NGS image uses the guide position. Analytical LO
+uses guide positions and photon rates in request order. Fitted batch
+scheduling uses positions and magnitudes. Preserve order when it indexes
+an array or matrix.
+
+### Other keys
+
+| Key | Inputs |
+| --- | --- |
+| `ngs_ho` | Calculated spots use `ho_control`, `ho_imaging`, and `precision`. Reduced also uses `model_grid`. Interpolated spots use `interpolate_ngs_ho` from the lookup's `cache_identity`. |
+| `precision` | Precision when a cached calculation depends on it |
+
+### Composing keys
+
+- Define each prediction cache entry in one `CacheKeys` method in
+  `ao_core.models._cache_keys`. Name the method after the entry and list
+  its dependencies there using named key groups and request-axis keys.
+- Resolve configuration fingerprints and fixed request inputs once,
+  including HO mode, precision, and the guide-image source. Pass each entry
+  method only the inputs it still needs.
+- Return a flat tuple with the entry name first, followed by its inputs.
+  Keep the cache lookup, the calculation and its arguments, and the retention
+  policy visible at the call site.
+
+```python
+key = cache_keys.uncertainty_pupil(wavelength=wavelength_key, max_exposure=max_exposure_key)
+pupil = cache.get_or_compute(
+    key, PupilSampling.prepare, config, wave, *grid, policy="warmup_only",
+)
+```
+
+For Full uncertainty, the longest exposure selects the pupil preparation
+grid and `lo_loop` supplies the cadence. A calculation that returns one
+value per exposure would use the ordered exposure sequence.
+
+Share a key when the cached result is interchangeable. Include model,
+precision, or backend only when it affects safe reuse. Verify misses for
+changes that affect the value and identical keys for the intended reuse
+cases. The `residual_coma` key uses `ho_control` and `lo_loop` derived from
+the fitted controller's gain, delay, and frame rate.
+
+Analytical guide control and field covariance use the same `ngs_ho` source
+identity. A file-backed lookup can use its content fingerprint when the
+configuration and asterism key already identify the observation. A shared
+interpolator allows both HO models to use the same warmed result at matching inputs.
+See [cache usage](scientific-models.md#reusing-preparation-across-requests).
+
 ## Git Hook
 
 Bootstrap sets `core.hooksPath` to `.githooks`. The pre-commit hook runs

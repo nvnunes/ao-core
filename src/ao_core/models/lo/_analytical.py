@@ -5,13 +5,13 @@ from dataclasses import dataclass, replace
 import numpy as np
 from astropy import units as u
 
+from .._physical_config import _asterism_key, _field_point_key
 from ..atmosphere import project_atmosphere
-from ..cache import _cache_key
 from ..control import FixedGainIntegrator, TipTiltControl
-from ..ho._model import _common_optical_inputs, _lookup_ngs_ho
+from ..ho._model import _lookup_ngs_ho
 from ._blur import LoBlurModel, LoSensingDiagnostics, LoSensingSettings
 from ._covariance import AtmosphericTiltCovarianceModel, ResidualComaCovarianceModel
-from ._optics import prepare_pupil_modes
+from ._optics import _prepare_optical_calibration, prepare_pupil_modes
 from ._sensing import NgsSensingModel
 
 
@@ -88,32 +88,15 @@ def _prepare_lo_atmosphere_and_pupil(config):
     return atmosphere, pupil
 
 
-def _coma_physical_inputs(config):
-    return (
-        *_common_optical_inputs(config),
-        getattr(config.pupil, "amplitude", None), getattr(config.pupil, "pitch", None),
-        config.mirrors, config.mirror_geometries,
-        config.inversion_floor, config.estimator_regularization,
-    )
-
-
-def _residual_coma_key(config, controller, optical_geometry):
-    return _cache_key(
-        "sampling-residual-coma", _coma_physical_inputs(config),
-        controller.gain, controller.delay, controller.frame_rate, controller.dtype.name,
-    )
-
-
 def _prepare_residual_coma(config, controller, optical_geometry):
     return _residual_coma_model(config, controller, *optical_geometry())
 
 
-def prepare_residual_coma(config, controller, optical_geometry, cache):
+def prepare_residual_coma(config, controller, optical_geometry, cache, key):
     if cache is None:
         return _prepare_residual_coma(config, controller, optical_geometry)
     return cache.get_or_compute(
-        _residual_coma_key, _prepare_residual_coma, config, controller, optical_geometry,
-        policy="ram_and_disk",
+        key, _prepare_residual_coma, config, controller, optical_geometry, policy="ram_and_disk",
     )
 
 
@@ -132,17 +115,7 @@ def _residual_coma_model(config, controller, atmosphere, pupil):
 class _AnalyticalLoGeometry:
     """Prepare the atmosphere, pupil and common correction for `LoBlurModel`."""
 
-    @staticmethod
-    def key(config, settings):
-        return _cache_key(
-            "calculated-lo-geometry", _coma_physical_inputs(config),
-            getattr(config.pupil, "static_opd", None),
-            getattr(config.low_order_sources, "wavelengths", None),
-            config.low_order_detector, config.low_order_loop,
-            settings.one_ngs_displacements, settings.multi_ngs_displacements,
-        )
-
-    def __init__(self, config, settings):
+    def __init__(self, config):
         if config.atmosphere is None or config.low_order_loop is None:
             raise ValueError(
                 "LO prediction requires an atmosphere and a low-order loop"
@@ -172,11 +145,6 @@ class _AnalyticalLoGeometry:
             dtype=np.float64,
         )
         atmosphere, pupil = _prepare_lo_atmosphere_and_pupil(config)
-        physical_pupil = config.pupil
-        self.guide_pupil = (
-            physical_pupil if physical_pupil.science_ncpa is None
-            else replace(physical_pupil, science_ncpa=None)
-        )
         self.covariances = _AnalyticalLoCovariances(
             AtmosphericTiltCovarianceModel(
                 atmosphere,
@@ -186,44 +154,31 @@ class _AnalyticalLoGeometry:
             _residual_coma_model(config, self.controller, atmosphere, pupil),
         )
         self.guide_wavelength = sources.wavelengths[0]
-        self.sensing = NgsSensingModel(
-            pupil,
-            self.guide_wavelength,
-            detector,
-            settings.one_ngs_displacements,
-            settings.multi_ngs_displacements,
+        self.sensing_optical = _prepare_optical_calibration(
+            pupil, self.guide_wavelength, detector.pixel_scale, int(detector.field_of_view.value),
+        )
+
+    def bind_sensing(self, detector, settings):
+        return NgsSensingModel._from_optical(
+            self.sensing_optical, detector,
+            settings.one_ngs_displacements, settings.multi_ngs_displacements,
         )
 
 
-
-def _prepare_analytical_geometry(config, settings, *, prepare_sensing_kernels):
-    result = _AnalyticalLoGeometry(config, settings)
+def _prepare_analytical_geometry(config, *, prepare_sensing_kernels):
+    result = _AnalyticalLoGeometry(config)
     if prepare_sensing_kernels:
         # Account for these shared buffers before insertion into the RAM cache.
-        _ = result.sensing._kernels
+        _ = result.sensing_optical.kernels
     return result
 
 
-def prepare_analytical_geometry(config, settings, cache):
+def prepare_analytical_geometry(config, cache, cache_keys):
     if cache is None:
-        return _prepare_analytical_geometry(config, settings, prepare_sensing_kernels=False)
+        return _prepare_analytical_geometry(config, prepare_sensing_kernels=False)
     return cache.get_or_compute(
-        lambda config, settings, **_: _AnalyticalLoGeometry.key(config, settings),
-        _prepare_analytical_geometry, config, settings, prepare_sensing_kernels=True,
-        policy="ram_and_disk",
-    )
-
-
-def _guide_solution_key(config, model, backend, precision, geometry, settings, diagnostics, guide_model, ngs_ho):
-    return _cache_key(
-        "calculated-guide-solution", _AnalyticalLoGeometry.key(config, settings),
-        model, backend, precision, config.ngs,
-        config.sampling_uncertainty_model if model == "reduced" else None,
-        settings.reconstructor_noise_variance_multiplier,
-        settings.reconstructor_noise_covariance, diagnostics,
-        config.static_opd_sampling, config.tilt_removal, config.air_temperature,
-        config.air_pressure, config.relative_humidity, config.ciddor_compressibility,
-        None if ngs_ho is None else ngs_ho.cache_identity,
+        cache_keys.lo_geometry(), _prepare_analytical_geometry, config,
+        prepare_sensing_kernels=True, policy="ram_and_disk",
     )
 
 
@@ -256,66 +211,65 @@ def _guide_image_sampling(wavelength, pupil, detector):
     return pixel, side
 
 
-def _solve_guides(config, model, backend, precision, geometry, settings, diagnostics, guide_model, ngs_ho):
-    from ..ho import HoPsfModel, HoPsfRequest
-
-    if ngs_ho is not None:
-        config = _lookup_ngs_ho(config, ngs_ho)
-    stars = config.ngs
-    if not stars:
-        raise ValueError("LO prediction requires at least one resolved NGS")
-    supplied = tuple(star.ho_psf is not None for star in stars)
-    if any(supplied) and not all(supplied):
-        raise ValueError(
-            "Supply HO PSFs for all guide stars or leave them all unset"
-        )
-    positions = u.Quantity([star.position for star in stars]).to_value(u.arcsec)
-
+def _render_guide_images(config, geometry, positions, guide_model, cache_keys):
     sources = config.low_order_sources
     detector = config.low_order_detector
     wave = geometry.guide_wavelength
-    if all(supplied):
-        images = tuple(star.ho_psf for star in stars)
-        pixels = np.array(
-            [star.ho_pixel_scale.to_value(u.mas / u.pix) for star in stars]
-        )
+    guide_pupil = config.pupil._for_guiding()
+    guide_pixel, side = _guide_image_sampling(wave, guide_pupil, detector)
+    guide = replace(
+        config,
+        pupil=guide_pupil,
+        science_sources=replace(
+            sources,
+            directions=positions * u.arcsec,
+            zenith=None,
+            azimuth=None,
+            magnitudes=None,
+        ),
+        science_detector=replace(
+            detector,
+            pixel_scale=guide_pixel,
+            field_of_view=side * u.pix,
+        ),
+        mirrors=config.mirrors[:1],
+        mirror_geometries=config.mirror_geometries[:1],
+        residual_high_order_loop=None,
+        detector_origin="geometric",
+    )
+    images = guide_model._predict_guide_images(guide, cache_keys)
+    return images, guide_pixel.to_value(u.mas / u.pix)
+
+
+def _solve_guides(
+    config, model, backend, precision, geometry, sensing, settings, diagnostics, guide_images,
+    cache_keys, ngs_ho,
+):
+    from ..ho import HoPsfModel
+
+    stars = config.ngs
+    if not stars:
+        raise ValueError("LO prediction requires at least one resolved NGS")
+    positions = u.Quantity([star.position for star in stars]).to_value(u.arcsec)
+
+    if ngs_ho is not None:
+        images, pixels = _lookup_ngs_ho(config, ngs_ho)
     else:
-        guide_pupil = geometry.guide_pupil
-        guide_pixel, side = _guide_image_sampling(wave, guide_pupil, detector)
-        guide = replace(
-            config,
-            pupil=guide_pupil,
-            science_sources=replace(
-                sources,
-                directions=positions * u.arcsec,
-                zenith=None,
-                azimuth=None,
-                magnitudes=None,
-            ),
-            science_detector=replace(
-                detector,
-                pixel_scale=guide_pixel,
-                field_of_view=side * u.pix,
-            ),
-            mirrors=config.mirrors[:1],
-            mirror_geometries=config.mirror_geometries[:1],
-            residual_high_order_loop=None,
-            detector_origin="geometric",
-        )
-        if guide_model is None:
-            guide_model = HoPsfModel(model=model, backend=backend, precision=precision)
-        spots = guide_model.predict(HoPsfRequest(config=guide))
-        images = spots.psfs / spots.full_flux
-        pixels = np.full(len(images), guide_pixel.to_value(u.mas / u.pix))
+        if guide_images is None:
+            guide_model = HoPsfModel._for_guides(model, backend, precision)
+            images, pixel = _render_guide_images(config, geometry, positions, guide_model, cache_keys)
+        else:
+            images, pixel = guide_images(positions)
+        pixels = np.full(len(images), pixel)
     rate = geometry.controller.frame_rate
     photons = np.array([(star.flux / rate).to_value(u.photon) for star in stars])
-    measurements = geometry.sensing.measure(images, pixels, photons)
+    measurements = sensing.measure(images, pixels, photons)
     prior = settings.reconstructor_noise_covariance
     if diagnostics or (len(images) > 1 and prior is None):
-        widths, energies = geometry.sensing.spot_metrics(images, pixels)
+        widths, energies = sensing.spot_metrics(images, pixels)
     if prior is None:
         values = (
-            geometry.sensing.reconstructor_noise_prior(photons, widths, energies)
+            sensing.reconstructor_noise_prior(photons, widths, energies)
             if len(images) > 1
             else np.zeros((2, 2))
         )
@@ -348,7 +302,7 @@ def _solve_guides(config, model, backend, precision, geometry, settings, diagnos
         LoSensingDiagnostics(
             psfs=tuple(images),
             pixel_scale=pixels * u.mas,
-            centroid_scale=geometry.sensing.centroid_scale * (u.mas / u.pix),
+            centroid_scale=sensing.centroid_scale * (u.mas / u.pix),
             photons_per_frame=photons * u.photon,
             gains=gains,
             variances=variances,
@@ -379,30 +333,67 @@ class _PreparedAnalyticalLo:
 
     def __init__(
         self, config, model, backend, precision, *, geometry=None, settings=None,
-        diagnostics=False, guide_model=None, ngs_ho=None, cache=None,
+        diagnostics=False, guide_images=None, ngs_ho=None, cache=None, cache_keys=None, asterism_key=None,
     ):
         if settings is None:
             settings = LoSensingSettings()
         if geometry is None:
-            geometry = prepare_analytical_geometry(config, settings, cache)
-        source = None if ngs_ho is None else getattr(ngs_ho, "cache_identity", None)
-        args = (config, model, backend, precision, geometry, settings, diagnostics, guide_model, ngs_ho)
-        if cache is None or diagnostics or (ngs_ho is not None and source is None):
+            geometry = prepare_analytical_geometry(config, cache, cache_keys)
+        sensing = geometry.bind_sensing(config.low_order_detector, settings)
+
+        self._cache = None if diagnostics or settings.reconstructor_noise_covariance is not None else cache
+        self._cache_keys = cache_keys
+        self._asterism_key = asterism_key
+
+        args = (
+            config, model, backend, precision, geometry, sensing, settings, diagnostics,
+            guide_images, cache_keys, ngs_ho,
+        )
+        if self._cache is None:
             solution = _solve_guides(*args)
         else:
-            solution = cache.get_or_compute(
-                _guide_solution_key, _solve_guides, *args, policy="ram_and_disk",
+            if self._asterism_key is None:
+                self._asterism_key = _asterism_key(config.ngs)
+            key = cache_keys.guide_solution(
+                asterism=self._asterism_key,
+                ngs_sensing_offsets=settings._ngs_sensing_offsets_key,
             )
+            solution = self._cache.get_or_compute(key, _solve_guides, *args, policy="warmup_only")
         self.geometry = geometry
         self.settings = settings
         self.covariances = geometry.covariances
-        self.sensing = geometry.sensing
+        self.sensing = sensing
         self.stars = solution.stars
         self.control = solution.control
         self.measurements = solution.measurements
         self.variances = solution.variances
         self.coma_responses = solution.coma_responses
         self.sensing_diagnostics = solution.sensing_diagnostics
+
+    def field_covariances(self, blur, science, *, error_breakdown, points_key=None):
+        """Evaluate the assembled covariance for this ordered science field."""
+        if self._cache is None or error_breakdown:
+            return self._evaluate_field_covariances(blur, science, error_breakdown)
+        if points_key is None:
+            points_key = tuple(map(_field_point_key, science))
+        key = self._cache_keys.field_covariance(
+            asterism=self._asterism_key,
+            ngs_sensing_offsets=self.settings._ngs_sensing_offsets_key,
+            points=points_key,
+        )
+        return self._cache.get_or_compute(
+            key, self._evaluate_field_covariances, blur, science, error_breakdown=False,
+            policy="warmup_only",
+        )
+
+    def _evaluate_field_covariances(self, blur, science, error_breakdown):
+        blocks = self.covariances.filtered_covariances(
+            self.stars, science, self.control.scalar_feedback.strengths,
+            error_breakdown=error_breakdown,
+        )
+        return blur._field_covariances(
+            self.control, blocks, self.variances, self.coma_responses,
+        )
 
     def sampling_inputs(self):
         """Keep the loop and coma response without retaining sensing buffers."""

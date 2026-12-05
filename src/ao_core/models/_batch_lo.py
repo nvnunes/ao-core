@@ -7,11 +7,14 @@ from functools import cache
 import numpy as np
 from astropy import units as u
 
+from ._cache_keys import CacheKeys
+from ._physical_config import _field_point_key
 from .ho import HoPsfModel
 from .lo import LoBlurModel, LoBlurRequest
 from .lo._analytical import (
     _LoSamplingInputs,
     _prepare_lo_atmosphere_and_pupil,
+    _render_guide_images,
     prepare_analytical_geometry,
     prepare_residual_coma,
 )
@@ -36,7 +39,7 @@ class PreparedLo:
     sampling: _LoSamplingInputs | None
 
 
-def prepare_lo(model, settings, inputs, configs, *, breakdown, diagnostics, sampling):
+def prepare_lo(model, settings, inputs, configs, groups, *, cache_keys, breakdown, diagnostics, sampling):
     """Prepare compact field covariances and one control solution per asterism."""
     lo = LoBlurModel(
         model=model.model, backend=model.backend, precision=model.precision, cache=model.cache,
@@ -47,6 +50,8 @@ def prepare_lo(model, settings, inputs, configs, *, breakdown, diagnostics, samp
             settings,
             inputs.ngs_ho,
             configs,
+            groups,
+            cache_keys=cache_keys,
             breakdown=breakdown,
             diagnostics=diagnostics,
             sampling=sampling,
@@ -55,44 +60,63 @@ def prepare_lo(model, settings, inputs, configs, *, breakdown, diagnostics, samp
         lo,
         inputs.lo,
         configs,
+        cache_keys=cache_keys,
         breakdown=breakdown,
         sampling=sampling,
     )
 
 
+def _guide_positions(groups):
+    """Collect unique calculated guide positions in first-use order."""
+    return tuple(dict.fromkeys((x, y) for group in groups for x, y, _ in group.key))
+
+
+def _batch_guide_images(lo, config, geometry, groups, cache_keys):
+    positions = _guide_positions(groups)
+    rows = {position: index for index, position in enumerate(positions)}
+    images = pixel = None
+
+    def select(asterism):
+        nonlocal images, pixel
+        if images is None:
+            # Warm guide solutions can bypass image preparation entirely.
+            guide_model = HoPsfModel._for_guides(lo.model, lo.backend, lo.precision, lo.cache)
+            images, pixel = _render_guide_images(
+                config, geometry, np.asarray(positions), guide_model, cache_keys,
+            )
+        return tuple(images[rows[_field_point_key(point)]] for point in asterism), pixel
+
+    return select
+
+
 def _prepare_analytical_lo(
-    lo, settings, ngs_ho, configs, *, breakdown, diagnostics, sampling
+    lo, settings, ngs_ho, configs, groups, *, cache_keys, breakdown, diagnostics, sampling
 ):
-    guide_model = None
-    if ngs_ho is None and any(
-        star.ho_psf is None for config in configs for star in config.ngs
-    ):
-        guide_model = HoPsfModel(
-            model=lo.model, backend=lo.backend, precision=lo.precision, cache=lo.cache,
-        )
-        guide_model._request_preparation = {}
-    geometry = prepare_analytical_geometry(configs[0], settings, lo.cache)
+    config = configs[0]
+    if ngs_ho is None and cache_keys is None:
+        cache_keys = CacheKeys(config._cache_keys, lo.model, lo.precision)
+    geometry = prepare_analytical_geometry(config, lo.cache, cache_keys)
+    guide_images = (
+        _batch_guide_images(lo, config, geometry, groups, cache_keys)
+        if ngs_ho is None else None
+    )
     prepared = []
-    for config in configs:
+    for config, group in zip(configs, groups, strict=True):
         lo_request = LoBlurRequest(
             config=config,
             settings=settings,
             ngs_ho=ngs_ho,
             sensing_diagnostics=diagnostics,
         )
-        state = lo._prepare_analytical(lo_request, geometry=geometry, guide_model=guide_model)
-        blur = lo._analytical_blur_model(state)
-        blocks = state.covariances.filtered_covariances(
-            state.stars,
-            config.science_sources.directions.to_value(u.arcsec),
-            state.control.scalar_feedback.strengths,
-            error_breakdown=breakdown,
+        state = lo._prepare_analytical(
+            lo_request, geometry=geometry, guide_images=guide_images, cache_keys=cache_keys,
+            asterism_key=group.key,
         )
-        terms, residual, error = blur._field_covariances(
-            state.control,
-            blocks,
-            state.variances,
-            state.coma_responses,
+        blur = lo._analytical_blur_model(state)
+        points_key = tuple(group.positions)
+        terms, residual, error = state.field_covariances(
+            blur, config.science_sources.directions.to_value(u.arcsec),
+            error_breakdown=breakdown, points_key=points_key,
         )
         prepared.append(
             PreparedLo(
@@ -108,7 +132,9 @@ def _prepare_analytical_lo(
     return prepared
 
 
-def _prepare_fitted_lo(lo, provider, configs, *, breakdown, sampling):
+def _prepare_fitted_lo(lo, provider, configs, *, cache_keys, breakdown, sampling):
+    if sampling and cache_keys is None:
+        cache_keys = CacheKeys(configs[0]._cache_keys, lo.model, lo.precision)
     guides = [
         _guide_lo_query(
             config.low_order_sources.directions, config.low_order_sources.magnitudes
@@ -170,10 +196,10 @@ def _prepare_fitted_lo(lo, provider, configs, *, breakdown, sampling):
                 )
             if stars.coma_responses.shape[1] > len(_COMA_ORDERS):
                 raise ValueError("Sampling uncertainty supports coma orders 3, 5 and 7")
-            key = (controller.gain, controller.delay, rate, controller.dtype)
+            key = cache_keys.residual_coma(controller=controller)
             if key not in coma_models:
                 coma_models[key] = prepare_residual_coma(
-                    config, controller, optical_geometry, lo.cache,
+                    config, controller, optical_geometry, lo.cache, key,
                 )
             temporal = _LoSamplingInputs(
                 control=control,

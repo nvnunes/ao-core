@@ -74,7 +74,14 @@ class NormalizedCentroidErrorFourierTable:
 
 @runtime_checkable
 class LoInputProvider(Protocol):
-    """Look up fitted inputs for `LoBlurModel` for one bound system and atmosphere."""
+    """Look up fitted inputs for `LoBlurModel` for one bound system and atmosphere.
+
+    A Fourier provider can supply a `cache_identity` for its fitted bundle,
+    its bound `zenith` and its `calculation_dtype` to enable warmup-only noise
+    OTF caching. Hybrid uses the Fourier bank fingerprint as the bundle
+    identity. The cache applies when the provider and prediction use the
+    same precision.
+    """
 
     @property
     def noise_model(self) -> Literal["gaussian", "fourier"]:

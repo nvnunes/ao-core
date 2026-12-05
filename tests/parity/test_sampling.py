@@ -117,6 +117,29 @@ def test_cached_sobol_draws_match_direct_evaluation():
         ) <= 0.03 * np.linalg.norm(expected)
 
 
+
+def test_sobol_draws_at_cdf_limits_use_pairs_with_nonzero_probability():
+    from ao_core.models._all_order import RemainderQuadrature
+    from ao_core.models._sobol_remainder import _decode_numpy, decoded_quartet_functions
+
+    covariances = np.zeros((1, 4, 4), dtype=np.float32)
+    weights = np.zeros((1, 1, 4, 4), dtype=np.complex64)
+    weights[0, 0][np.triu_indices(4, 1)] = [
+        0.86950898, 0.76509351, 0.37843567, 0.296902, 0.69780093, 0.45928994,
+    ]
+    quadrature = RemainderQuadrature(covariances, weights)
+    draws = np.array([
+        [0.5, 0.9, 1 - 2**-24, 0.25],
+        [0.0, 0.0, np.nextafter(1.0, 0.0), np.nextafter(1.0, 0.0)],
+    ])
+    expected = [[0, 3, 2, 3], [0, 1, 2, 3]]
+    decode, _ = decoded_quartet_functions()
+    for decoder in (decode, _decode_numpy):
+        indices = np.empty((len(draws), 4), dtype=np.uint16)
+        decoder(*quadrature.search, draws, indices)
+        np.testing.assert_array_equal(indices, expected)
+
+
 def test_metal_gaussian_contraction_matches_cpu_with_identical_quartets():
     torch = pytest.importorskip("torch")
     if not torch.backends.mps.is_available():

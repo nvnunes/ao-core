@@ -2,13 +2,14 @@
 
 import os
 import pickle
+from dataclasses import replace
 from multiprocessing import get_context
 from threading import Event, current_thread
 
 import numpy as np
 import pytest
 
-from ao_core.models import DiskCache
+from ao_core.models import DiskCache, DiskCachePath, RamCache
 from ao_core.models._disk_cache import _BoundedWriter
 
 
@@ -17,7 +18,7 @@ def _calculate(label, count):
 
 
 def _prepare(cache, label, count=500, *, policy="ram_and_disk", calc=_calculate):
-    return cache.get_or_compute(lambda label, count: (label, count), calc, label, count, policy=policy)
+    return cache.get_or_compute(("array", label, count), calc, label, count, policy=policy)
 
 
 def _writing_worker(directory, limit, writing, proceed, outcome):
@@ -68,8 +69,8 @@ def test_reopening_same_directory_can_change_the_disk_budget(tmp_path):
     cache = DiskCache(tmp_path, max_disk_bytes=20_000, max_bytes=0)
     _prepare(cache, 1)
     recent_value = _prepare(cache, 2)
-    old = cache._path(("ram_and_disk", (1, 500)))
-    recent = cache._path(("ram_and_disk", (2, 500)))
+    old = cache._write_directory._path(("ram_and_disk", ("array", 1, 500)))
+    recent = cache._write_directory._path(("ram_and_disk", ("array", 2, 500)))
     os.utime(old, (1, 1))
     assert not (tmp_path / ".ao-core-limit").exists()
     (tmp_path / ".ao-core-limit").write_text("20000", encoding="ascii")
@@ -119,7 +120,7 @@ def test_busy_reservation_leaves_prediction_and_disk_unchanged(tmp_path):
     worker = DiskCache(tmp_path, max_disk_bytes=20_000, max_bytes=0)
     existing = _prepare(writer, 1)
     used = writer.disk_size_bytes
-    with writer._reservation() as reserved:
+    with writer._write_directory._reservation() as reserved:
         assert reserved
         np.testing.assert_array_equal(_prepare(worker, 1, calc=_must_reload), existing)
         new = _prepare(worker, 2)
@@ -132,16 +133,16 @@ def test_background_eviction_uses_reads_from_other_cache_instances(tmp_path):
     writer = DiskCache(tmp_path, max_disk_bytes=10_000, max_bytes=0)
     for label in (1, 2):
         _prepare(writer, label)
-        file = writer._path(("ram_and_disk", (label, 500)))
+        file = writer._write_directory._path(("ram_and_disk", ("array", label, 500)))
         os.utime(file, (label, label))
     reader = DiskCache(tmp_path, max_disk_bytes=10_000, max_bytes=0)
     _prepare(reader, 1, calc=_must_reload)
     _prepare(writer, 3)
-    assert writer._cleaner is not None
-    writer._cleaner.join(timeout=10)
-    assert not writer._cleaner.is_alive()
-    assert writer._path(("ram_and_disk", (1, 500))).exists()
-    assert not writer._path(("ram_and_disk", (2, 500))).exists()
+    assert writer._write_directory._cleaner is not None
+    writer._write_directory._cleaner.join(timeout=10)
+    assert not writer._write_directory._cleaner.is_alive()
+    assert writer._write_directory._path(("ram_and_disk", ("array", 1, 500))).exists()
+    assert not writer._write_directory._path(("ram_and_disk", ("array", 2, 500))).exists()
     _prepare(writer, 3)
     _prepare(reader, 3, calc=_must_reload)
     assert writer.disk_size_bytes <= writer.max_disk_bytes
@@ -160,13 +161,13 @@ def test_clearing_disk_cache_protects_a_replacement_from_an_old_cleaner(tmp_path
     flock = fcntl.flock
 
     def pause_cleaner_before_lock(fd, mode):
-        if current_thread() is worker._cleaner:
+        if current_thread() is worker._write_directory._cleaner:
             opened_old_lock.set()
             assert resume.wait(10)
         flock(fd, mode)
 
     monkeypatch.setattr(fcntl, "flock", pause_cleaner_before_lock)
-    worker._request_cleanup(worker.max_disk_bytes)
+    worker._write_directory._request_cleanup(worker.max_disk_bytes)
     try:
         assert opened_old_lock.wait(10)
         cache.clear_disk_cache()
@@ -176,9 +177,9 @@ def test_clearing_disk_cache_protects_a_replacement_from_an_old_cleaner(tmp_path
         expected = _prepare(replacement, 3)
     finally:
         resume.set()
-        worker._cleaner.join(timeout=10)
+        worker._write_directory._cleaner.join(timeout=10)
 
-    assert not worker._cleaner.is_alive()
+    assert not worker._write_directory._cleaner.is_alive()
     worker.clear_disk_cache()
     assert worker.disk_size_bytes == 0
     np.testing.assert_array_equal(_prepare(replacement, 3, calc=_must_reload), expected)
@@ -224,7 +225,7 @@ def test_processes_share_reads_and_the_pending_write_cap(tmp_path):
         assert label == 1
         assert published < committed <= limit
         _prepare(writer, 1, calc=_must_reload)
-        assert not writer._path(("ram_and_disk", (2, 500))).exists()
+        assert not writer._write_directory._path(("ram_and_disk", ("array", 2, 500))).exists()
     finally:
         proceed.set()
         for worker in workers:
@@ -241,20 +242,17 @@ def test_cleanup_uses_serialized_size_for_shared_array_views(tmp_path):
     value = tuple(base[i : i + 500] for i in range(10))
     limit = len(pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL)) + 64
     cache = DiskCache(tmp_path, max_disk_bytes=limit, max_bytes=0)
-    def key():
-        return "views"
-
-    cache.get_or_compute(lambda: "old", lambda: base, policy="ram_and_disk")
+    cache.get_or_compute(("old",), lambda: base, policy="ram_and_disk")
     assert cache.disk_size_bytes > 64
 
-    cache.get_or_compute(key, lambda: value, policy="ram_and_disk")
-    assert cache._cleaner is not None
-    cache._cleaner.join(timeout=10)
+    cache.get_or_compute(("views",), lambda: value, policy="ram_and_disk")
+    assert cache._write_directory._cleaner is not None
+    cache._write_directory._cleaner.join(timeout=10)
     assert cache.disk_size_bytes == 0
     assert not list(tmp_path.glob(".ao-core-pending-*"))
-    cache.get_or_compute(key, lambda: value, policy="ram_and_disk")
+    cache.get_or_compute(("views",), lambda: value, policy="ram_and_disk")
     assert 0 < cache.disk_size_bytes <= limit
-    loaded = cache.get_or_compute(key, _must_reload, policy="ram_and_disk")
+    loaded = cache.get_or_compute(("views",), _must_reload, policy="ram_and_disk")
     for view, expected in zip(loaded, value, strict=True):
         np.testing.assert_array_equal(view, expected)
 
@@ -262,14 +260,154 @@ def test_cleanup_uses_serialized_size_for_shared_array_views(tmp_path):
 def test_disk_budget_can_fit_an_entry_smaller_than_its_ram_charge(tmp_path):
     limit = len(pickle.dumps(42, protocol=pickle.HIGHEST_PROTOCOL))
     cache = DiskCache(tmp_path, max_disk_bytes=limit, max_bytes=0)
-    assert cache.get_or_compute(lambda: "small", lambda: 42, policy="ram_and_disk") == 42
+    assert cache.get_or_compute(("small",), lambda: 42, policy="ram_and_disk") == 42
     assert cache.disk_size_bytes == limit
 
 
 def test_recomputing_a_truncated_entry_republishes_it(tmp_path):
     cache = DiskCache(tmp_path, max_disk_bytes=20_000, max_bytes=0)
     expected = _prepare(cache, 1)
-    file = cache._path(("ram_and_disk", (1, 500)))
+    file = cache._write_directory._path(("ram_and_disk", ("array", 1, 500)))
     file.write_bytes(b"")
     np.testing.assert_array_equal(_prepare(cache, 1), expected)
     np.testing.assert_array_equal(_prepare(cache, 1, calc=_must_reload), expected)
+
+
+
+def test_persistent_hits_and_working_eviction_use_separate_paths(tmp_path):
+    persistent = DiskCachePath(path=tmp_path / "persistent", max_disk_bytes=20_000, retention="warmup")
+    working = DiskCachePath(path=tmp_path / "working", max_disk_bytes=5000, retention="lru")
+    readonly = replace(persistent, retention="readonly", max_disk_bytes=None)
+    options = {"paths": (readonly, working)}
+    seed = DiskCache(paths=(persistent,), max_bytes=0)
+    _prepare(seed, 1)
+    assert seed.disk_size_bytes > 0
+
+    worker = DiskCache(**options, max_bytes=5000)
+    _prepare(worker, 1, calc=_must_reload)
+    _prepare(worker, 2, policy="ram_only")  # Evict the promoted image.
+    assert worker.disk_size_bytes == 0
+    _prepare(worker, 3)
+    _prepare(worker, 4)
+    assert worker.disk_size_bytes > 0
+    _prepare(DiskCache(**options, max_bytes=0), 3, calc=_must_reload)
+
+    worker._write_directory._evict_disk(headroom=working.max_disk_bytes)
+    assert worker.disk_size_bytes == 0
+    worker.clear_disk_cache()
+    assert not working.path.exists()
+    assert len(list(persistent.path.glob("*.prepared"))) == 1
+    reader = DiskCache(**options, max_bytes=0)
+    _prepare(reader, 1, calc=_must_reload)
+    assert reader.disk_size_bytes == 0
+
+
+def test_warmup_only_promotes_disk_hits_and_discards_misses_and_evictions(tmp_path, monkeypatch):
+    warmup = DiskCachePath(
+        path=tmp_path / "warmed", retention="warmup", max_disk_bytes=20_000,
+    )
+    working = DiskCachePath(
+        path=tmp_path / "working", retention="lru", max_disk_bytes=20_000,
+    )
+    seed = DiskCache(paths=(warmup,))
+    selected = "warmup_only"
+    expected = _prepare(seed, 1, policy=selected)
+    normal = _prepare(seed, 1)  # Policy is part of the disk key.
+    assert seed.size_bytes == 0
+    assert len(list(warmup.path.glob("*.prepared"))) == 2
+    _prepare(seed, 2, policy="ram_only")
+    assert seed.size_bytes > 0
+    assert len(list(warmup.path.glob("*.prepared"))) == 2
+
+    readonly = replace(warmup, retention="readonly", max_disk_bytes=None)
+    runtime = DiskCache(paths=(readonly, working), max_bytes=7_000)
+    loaded = _prepare(runtime, 1, policy=selected, calc=_must_reload)
+    np.testing.assert_array_equal(loaded, expected)
+    assert runtime.size_bytes > 0
+    with monkeypatch.context() as patches:
+        patches.setattr(runtime, "_load", _must_reload)
+        assert _prepare(runtime, 1, policy=selected, calc=_must_reload) is loaded
+
+    for cache in (runtime, RamCache()):
+        before = cache.size_bytes
+        first = _prepare(cache, 3, policy=selected)
+        second = _prepare(cache, 3, policy=selected)
+        assert first is not second
+        assert cache.size_bytes == before
+
+    with monkeypatch.context() as patches:
+        patches.setattr(runtime, "_spill", _must_reload)
+        _prepare(runtime, 2, policy="ram_only")
+        reloaded = _prepare(runtime, 1, policy=selected, calc=_must_reload)
+    assert reloaded is not loaded
+    np.testing.assert_array_equal(reloaded, expected)
+    assert runtime.disk_size_bytes == 0
+    assert len(list(warmup.path.glob("*.prepared"))) == 2
+
+    np.testing.assert_array_equal(_prepare(runtime, 1, calc=_must_reload), normal)
+    disk_only_runtime = DiskCache(paths=(readonly, working), max_bytes=0)
+    with monkeypatch.context() as patches:
+        patches.setattr(disk_only_runtime, "_spill", _must_reload)
+        np.testing.assert_array_equal(
+            _prepare(disk_only_runtime, 1, policy=selected, calc=_must_reload), expected,
+        )
+        _prepare(disk_only_runtime, 4, policy=selected)
+    assert disk_only_runtime.size_bytes == 0
+    assert disk_only_runtime.disk_size_bytes == 0
+    _prepare(disk_only_runtime, 4)
+    assert disk_only_runtime.disk_size_bytes > 0
+
+
+def test_warmup_path_keeps_entries_when_reopened_with_less_space(tmp_path):
+    persistent = DiskCachePath(path=tmp_path / "persistent", max_disk_bytes=9000, retention="warmup")
+    cache = DiskCache(paths=(persistent,), max_bytes=0)
+    _prepare(cache, 1)
+    retain = next(persistent.path.glob("*.prepared"))
+
+    smaller = DiskCachePath(path=persistent.path, max_disk_bytes=1, retention="warmup")
+    reader = DiskCache(paths=(smaller,), max_bytes=0)
+    np.testing.assert_array_equal(_prepare(reader, 2), _calculate(2, 500))
+    assert list(persistent.path.glob("*.prepared")) == [retain]
+    _prepare(reader, 1, calc=_must_reload)
+    reader.clear_disk_cache(path=persistent.path)
+    assert not persistent.path.exists()
+
+
+
+def test_readonly_cache_leaves_disk_state_untouched(tmp_path):
+    location = tmp_path / "shared"
+    original = DiskCachePath(path=location, max_disk_bytes=20_000, retention="warmup")
+    seed = DiskCache(paths=(original,), max_bytes=0)
+    expected = _prepare(seed, 1)
+    [entry] = location.glob("*.prepared")
+    os.utime(entry, (1, 1))
+    lock = location / ".ao-core-lock"
+    lock.unlink()
+    pending = location / ".ao-core-pending-interrupted"
+    pending.write_bytes(b"partial")
+    readonly = DiskCachePath(path=location, retention="readonly")
+
+    location.chmod(0o500)
+    try:
+        reader = DiskCache(paths=(readonly,))
+        assert reader.max_disk_bytes is None
+        np.testing.assert_array_equal(_prepare(reader, 1, calc=_must_reload), expected)
+        assert _prepare(reader, 2)[0] == 2
+        _prepare(reader, 2, calc=_must_reload)
+        with pytest.raises(ValueError, match="no writable path"):
+            reader.clear_disk_cache()
+        with pytest.raises(ValueError, match="Cannot clear a readonly"):
+            reader.clear_disk_cache(path=location)
+    finally:
+        location.chmod(0o700)
+
+    assert entry.stat().st_mtime_ns == 1_000_000_000
+    assert set(location.iterdir()) == {entry, pending}
+
+
+def test_disk_cache_rejects_multiple_writable_paths_before_opening_them(tmp_path):
+    first = DiskCachePath(path=tmp_path / "first", max_disk_bytes=20_000, retention="warmup")
+    second = DiskCachePath(path=tmp_path / "second", max_disk_bytes=20_000, retention="lru")
+    with pytest.raises(ValueError, match="at most one writable path"):
+        DiskCache(paths=(first, second))
+    assert not list(tmp_path.iterdir())

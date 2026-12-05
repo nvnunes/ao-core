@@ -12,7 +12,7 @@ from ._full_psf import FullPsfUncertainty
 from ._metric_covariance import pupil_metric_lags
 from ._reference_psf import MeanPsf, mean_psf_metrics, mean_psf_tilt_hessian
 from ._units import _quantity
-from .control import integrator_noise_lags
+from .control import integrator_noise_lags, reconstructed_noise_covariance
 from .metrics import metric_covariance, phase_responses
 from .pupil import ARCSEC
 from .uncertainty import UncertaintyMetricPrediction
@@ -239,7 +239,7 @@ def _exposure_noise(lo, frames):
     counts, dt = frames
     control = lo.control
     weights = control.reconstructor.value
-    measured = (weights * np.repeat(lo.variances.to_value(u.mas**2), 2)) @ weights.T
+    measured = reconstructed_noise_covariance(weights, lo.variances.to_value(u.mas**2))
     noise = integrator_noise_lags(
         control.feedback,
         measured,

@@ -1,6 +1,6 @@
 """Shared scientific components for adaptive optics."""
 
-from ._disk_cache import DiskCache
+from ._disk_cache import DiskCache, DiskCachePath
 from ._full_psf import (
     FullPsfCase,
     FullPsfInputs,
@@ -15,6 +15,7 @@ from .ho._model import NgsHoLookup, ScienceHoLookup
 
 __all__ = [
     "DiskCache",
+    "DiskCachePath",
     "FullPsfCase",
     "FullPsfInputs",
     "FullPsfModel",

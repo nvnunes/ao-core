@@ -15,7 +15,8 @@ from typing import Literal
 import numpy as np
 from astropy import units as u
 
-CachePolicy = Literal["ram_only", "ram_and_disk"]
+type CacheKey = tuple[str, *tuple[Hashable, ...]]
+CachePolicy = Literal["ram_only", "ram_and_disk", "warmup_only"]
 _DEFAULT_RAM_BYTES = 4_000_000_000
 _MISS = object()
 
@@ -147,34 +148,56 @@ class RamCache:
 
     def get_or_compute[T](
         self,
-        key_method: Callable[..., Hashable],
+        key: CacheKey,
+        /,
         calc_method: Callable[..., T],
         *args,
         policy: CachePolicy = "ram_only",
         **kwargs,
     ) -> T:
-        """Pass the same inputs to keying and, on a miss, preparation.
+        """Retrieve a value by its complete key, or compute it on a miss.
 
-        The key must identify every input that can affect the prepared value.
+        The key starts with the entry name, followed by any hashable inputs
+        needed to identify the value. The calculation receives the remaining
+        positional and keyword arguments.
         A disk-backed cache may persist values marked `ram_and_disk`.
+        A `warmup` disk path stores new `warmup_only` values directly.
+        Disk hits can populate RAM. For `warmup_only`, discard values
+        computed on ordinary misses and RAM copies on eviction.
         Concurrent misses may prepare the same value independently.
         """
-        if policy not in ("ram_only", "ram_and_disk"):
-            raise ValueError("policy must be 'ram_only' or 'ram_and_disk'")
-        key = policy, key_method(*args, **kwargs)
+        if policy not in ("ram_only", "ram_and_disk", "warmup_only"):
+            raise ValueError("policy must be 'ram_only', 'ram_and_disk' or 'warmup_only'")
+        if not isinstance(key, tuple) or not key:
+            raise TypeError("key must be a nonempty tuple beginning with an entry name")
+        if not isinstance(key[0], str) or not key[0]:
+            raise ValueError("cache entry name must be a nonempty string")
+        entry = (policy, key)
+        value = self._get(entry)
+        if value is _MISS:
+            value = calc_method(*args, **kwargs)
+            self._store(entry, value)
+        return value
+
+    def _get(self, key):
+        """Look up one entry and promote disk hits that fit in RAM."""
         with self._lock:
             entry = self._entries.get(key)
             if entry is not None:
                 self._entries.move_to_end(key)
                 return entry.value
         value = self._load(key)
-        if value is _MISS:
-            value = calc_method(*args, **kwargs)
-        self._remember(key, value)
+        if value is not _MISS:
+            self._remember(key, value)
         return value
 
     def _load(self, key):
         return _MISS
+
+    def _store(self, key, value):
+        """Store a new value when the cache supports its entry policy."""
+        if key[0] != "warmup_only":
+            self._remember(key, value)
 
     def _remember(self, key, value):
         entry = _Entry(value, _retained_bytes((key, value)))
@@ -193,7 +216,7 @@ class RamCache:
                 self._size_bytes += entry.size
         for old_key, old in spills:
             if old_key[0] == "ram_and_disk":
-                self._spill(old_key, old)
+                self._spill(old_key, old.value)
 
-    def _spill(self, key, entry):
+    def _spill(self, key, value):
         pass

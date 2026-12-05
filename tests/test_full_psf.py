@@ -213,7 +213,7 @@ def test_full_psf_selects_science_and_guide_sources_independently(
         assert u.isclose(wavelength, guide_wave)
         return image(wavelength, ngs_positions)
 
-    def computed_ho(self, request):
+    def computed_ho(self, request, cache_keys):
         calls.append("computed science")
         return image(science_wave, request.config.science_sources.directions)
 
@@ -230,7 +230,7 @@ def test_full_psf_selects_science_and_guide_sources_independently(
         sampling=None,
     )
 
-    def calculated(lo, settings, ngs_ho, configs, **kwargs):
+    def calculated(lo, settings, ngs_ho, configs, groups, **kwargs):
         if ngs_ho is None:
             calls.append("computed guide")
         else:

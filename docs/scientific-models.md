@@ -206,9 +206,9 @@ The common loop sets the frame cadence.
 
 Reduced uses the pupil sizes and modal order from
 [Sampling Settings](#sampling-settings), with a fixed spatial Fourier grid.
-It restores pupil coherence using the native static OPD map. The Fourier
-period must cover the pupil and output window with an even integer number
-of native pupil samples. Both detector origins and the full-plane flux convention
+It restores pupil coherence on the CPU using the native static OPD map.
+The Fourier period must cover the pupil and output window with an even integer
+number of native pupil samples. Both detector origins and the full-plane flux convention
 are the same as for Full. With `tilt_removal="pupil_fit"`, Reduced uses
 equal weights on illuminated native samples for static OPD and on occupied
 compact samples for atmospheric phase. Full weights the fit by pupil
@@ -360,11 +360,11 @@ the native frame cadence.
 The Closed-Loop Tilt Covariance (CLTC) model predicts angular displacement.
 Call `LoBlurModel.predict()` with a `LoBlurRequest` carrying the resolved
 physical configuration, guide stars and science directions. Guide stars carry
-incident photon rates. Supply a geometrically centred HO image as a
-fraction of incident flux in `NaturalGuideStar.ho_psf` and its angular
-pixel scale in `ho_pixel_scale`. Leave all guide PSFs unset to calculate
-them with HOPC. Reduced uses a single Gaussian. Full uses sampled centroid
-errors propagated through the LO controller. Use the resolved configuration
+incident photon rates. Pass an `ngs_ho` lookup in the request to supply
+geometrically centred guide images and their pixel scale. AO Core calculates
+the guide images with HOPC when the lookup is omitted. Reduced uses a single
+Gaussian. Full uses sampled centroid errors propagated through the LO
+controller. Use the resolved configuration
 shown under [Full PSF Prediction](#full-psf-prediction).
 
 ```python
@@ -572,19 +572,20 @@ model = FullPsfModel(model="full", cache=cache)
 `cache.size_bytes` reports estimated retained bytes and `cache.clear()`
 releases its entries. Provide a cache to reuse optical preparation,
 calculated guide-star solutions and shared covariance preparation.
+The cache also retains calculated HO images by science position so a later
+request can render only the missing points. Supplied HO lookups manage
+their own image reuse.
 Configured requests and explicit batches share work during each call.
 Full MPS optical workspaces stay within the request.
 The batch buffer budget applies to execution arrays and outputs. The
 RAM cache has its own byte budget.
 
-Cache keys use the resolved inputs a preparation depends on. AO Core
-can share compatible guide-star solutions with a supplied NGS HO
-lookup when the callable exposes a `cache_identity` revision string or
-a tuple of strings and numbers. Include the source revision and any
-bound conditions in that identity. Use the same identity across workers
-to share a disk entry. Use a new identity when the callable can return different images for an
-identical query. With an unversioned callable, the guide-star solve runs
-on each request. Sensing diagnostics also use a fresh guide solution.
+When caching a guide solution from an NGS HO lookup, the callable must
+expose a `cache_identity` revision string or a tuple of strings and numbers.
+Include the source revision and any bound conditions. Use the same identity
+across workers to share a disk entry. Use a new identity when the callable
+can return different images for an identical query. Requests for sensing
+diagnostics calculate a fresh guide solution.
 A science HO lookup remains independent of the guide
 and covariance preparation.
 
@@ -613,9 +614,20 @@ than reading and deserializing it from the intended storage. Allow disk
 spill when reload is faster and expected reuse repays the initial
 serialization and write cost.
 
-Full CPU and Reduced optical preparations, calculated guide-star solutions,
-and selected shared covariance preparations can spill when evicted from RAM
-or when they exceed its limit. A disk hit is promoted when it fits.
+NGS optics and selected shared covariance preparations use `ram_and_disk`.
+In regular operation, they can spill on RAM eviction, and a disk hit is
+promoted when it fits.
+Calculated HO images share cache entries across CPU and MPS for matching
+optical inputs, field positions, HO model and precision. Reduced HO optics
+can also be shared across render precisions. Shared analytical LO geometry
+holds the optical calibration and covariance models. Guide measurements
+supply detector noise, thresholds and sensing offsets when used.
+Science optics, calculated science and NGS HO images, analytical guide
+solutions, analytical field covariances, precomputed Fourier noise OTFs,
+Full uncertainty pupil preparations and Reduced sampling optics use
+`warmup_only`. A disk hit enters RAM if it fits.
+An ordinary miss is computed for the current request and discarded.
+Eviction discards the RAM copy.
 The writer publishes complete entries, and workers skip a spill when
 another writer or cleaner owns the lock. An entry that fits the total disk
 budget can request background cleanup when available space is short. A
@@ -626,6 +638,44 @@ entries. `cache.clear()` releases this instance's RAM entries.
 Call [`cache.clear_disk_cache()`](reference/api.md#ao_core.models.DiskCache.clear_disk_cache)
 after workers finish to delete the dedicated cache directory and its contents. Existing instances keep their RAM entries.
 Create a new cache instance to use the disk path again.
+
+### Configuring multiple disk paths
+
+The cache looks in RAM, then searches the disk paths in order. A readonly
+path reads entries from an existing directory and leaves its files untouched.
+The cache accepts at most one writable path. Use `lru` for working
+storage that evicts older entries when space is needed. Use `warmup` to
+write disk-eligible entries directly and keep them until explicit removal.
+
+```python
+from ao_core.models import DiskCache, DiskCachePath
+
+shared = DiskCachePath(path="shared-optics", retention="readonly")
+local = DiskCachePath(
+    path="local-cache", max_disk_bytes=20_000_000_000, retention="lru",
+)
+cache = DiskCache(paths=(shared, local))
+```
+
+To seed a path, open it with `warmup` retention and run normal predictions.
+The path stores both `ram_and_disk` and `warmup_only` entries as
+they are computed. A calculated science HO prediction seeds the requested
+images and the optics shared with other points at the same wavelength and
+configuration. Analytical LO predictions with calculated guide images seed
+those images for each selected guide-star position. To seed guide solutions and
+field covariances, use the calculated reconstructor noise prior and leave LO
+diagnostics and error breakdown off. Use the same asterisms and science
+positions in subsequent requests. Precomputed Fourier predictions seed the
+noise OTF for each asterism and science image grid. The same entry can
+serve different science positions. Full predictions with sampling uncertainty
+seed the pupil preparation for the matching configuration, wavelength and
+longest exposure in the batch. Reduced predictions with supplied science HO
+images and sampling uncertainty seed the modal optics for the matching
+configuration and wavelength. They can be reused across exposure durations.
+Open the seeded path as `readonly` in production. A worker reads a warmed
+entry from disk on its first hit
+and can reuse it from RAM on subsequent calls. Call `clear_disk_cache()`
+after workers finish to clear the writable path.
 
 ### Supplying prediction inputs
 
@@ -655,9 +705,8 @@ the configured telescope diameter. Fitted coma responses
 follow the leading radial orders 3, 5 and 7.
 
 For calculated CLTC, supply `ngs_ho` to look up guide images at the
-sensing wavelength. The supplied images replace any image in the
-guide-star record. With no lookup, AO Core uses resolved guide images
-when present and calls HOPC otherwise. Use `LoSensingSettings` to select
+sensing wavelength. AO Core calls HOPC to calculate guide images when
+the lookup is omitted. Use `LoSensingSettings` to select
 the sensing displacement grid, design noise prior and blur.
 
 ### Applying a supplied LO blur

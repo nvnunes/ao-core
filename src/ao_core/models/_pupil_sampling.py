@@ -7,20 +7,32 @@ from astropy import units as u
 
 from ._compact_optics import CompactPupilOptics
 from ._temporal_pupil import atmospheric_offset_covariance, half_plane_correction_lags
-from .cache import _cache_key
-from .ho._modal import SETUP_TILE_NODES, ModalHoCorrection, project_modal_geometry
-from .ho._model import _common_optical_inputs
+from .ho._modal import (
+    SETUP_TILE_NODES,
+    ModalHoCorrection,
+    project_modal_geometry,
+)
 from .ho._reduced import has_directional_modal_correction
 from .pupil import ARCSEC, make_pupil, optical_pupil
 
 _PUPIL_SIDE = 32
 
-def _full_sampling_nodes(settings, duration):
-    minimum = (
+def _full_sampling_minimum(settings):
+    return (
         settings.full_min_radial_nodes or settings.science_min_radial_nodes,
         settings.full_min_angular_nodes or settings.science_min_angular_nodes,
     )
-    return settings._science_nodes(duration, minimum=minimum)
+
+
+def _full_sampling_nodes(settings, duration):
+    return settings._science_nodes(duration, minimum=_full_sampling_minimum(settings))
+
+
+def _full_sampling_pupil(settings):
+    return (
+        settings.full_zernike_radial_order or settings.zernike_radial_order,
+        settings.full_modal_pupil_samples or settings.modal_pupil_samples,
+    )
 
 
 def _temporal_fourier_count(diameter, winds, dt, frames):
@@ -44,8 +56,7 @@ class PupilSampling:
             diameter,
             wave,
         )
-        order = settings.full_zernike_radial_order or settings.zernike_radial_order
-        reference = settings.full_modal_pupil_samples or settings.modal_pupil_samples
+        order, reference = _full_sampling_pupil(settings)
         modal = make_pupil(*optics_inputs, reference, order)
         optical = optical_pupil(
             *optics_inputs, _PUPIL_SIDE, order, reference_side=reference
@@ -110,17 +121,6 @@ class PupilSampling:
     def prepare(cls, config, wave, duration, dt, frames):
         """Prepare the reusable pupil and correction before attaching per-request lags."""
         return cls(config, wave, duration, dt, frames, prepare_lags=False)
-
-    @staticmethod
-    def preparation_key(config, wave, duration, dt, frames):
-        settings = config.sampling_uncertainty_model
-        return _cache_key(
-            "full-uncertainty", *_common_optical_inputs(config), config.pupil,
-            config.mirrors, config.mirror_geometries, config.residual_high_order_loop,
-            config.inversion_floor, config.estimator_regularization, settings, wave,
-            _full_sampling_nodes(settings, duration), dt,
-            frames,
-        )
 
     def for_request(self, atmospheric_lags):
         """Bind a fresh lag memo or share the active request's compatible one."""

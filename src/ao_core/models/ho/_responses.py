@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 
 import numpy as np
@@ -11,6 +11,7 @@ from astropy import units as u
 from scipy import ndimage
 
 from .._units import _PhysicalRecord, _quantity
+from ..cache import _cache_key
 from ..config import (
     DeformableMirrorConfig,
     LensletConfig,
@@ -288,7 +289,8 @@ class MirrorGeometry(_PhysicalRecord):
         pupil_x: One-dimensional x coordinates for the tilt-fit pupil in metres.
         pupil_y: One-dimensional y coordinates for the tilt-fit pupil in metres.
         pupil_mask: Pupil weights for calibrating command tilt on the supplied
-            axes. If omitted, the model samples the configured pupil there.
+            axes. If omitted, use the configured pupil. FITS geometry pads its
+            amplitude to the tilt-fit grid.
         fit_cutoff: Absolute singular-value cutoff for the phase-to-command fit.
     """
 
@@ -298,6 +300,11 @@ class MirrorGeometry(_PhysicalRecord):
     pupil_y: u.Quantity
     pupil_mask: np.ndarray | None = None
     fit_cutoff: float = 5e-4
+    _pad_pupil_for_tilt_fit: bool = field(default=False, repr=False)
+
+    @cached_property
+    def _cache_fingerprint(self):
+        return _cache_key(self)
 
     def __post_init__(self) -> None:
         for name in ("actuator_axis", "pupil_x", "pupil_y"):
@@ -335,6 +342,22 @@ class MirrorGeometry(_PhysicalRecord):
             object.__setattr__(self, "pupil_mask", weights)
         if not np.isfinite(self.fit_cutoff) or self.fit_cutoff < 0:
             raise ValueError("fit_cutoff must be finite and nonnegative")
+
+
+    def _tilt_fit_weights(self, pupil):
+        if self.pupil_mask is not None:
+            return self.pupil_mask
+        amplitude = pupil.amplitude
+        if self._pad_pupil_for_tilt_fit:
+            extra = np.array([len(self.pupil_y), len(self.pupil_x)]) - amplitude.shape
+            if np.any(extra < 0) or np.any(extra % 2):
+                raise ValueError("FITS tilt-fit grid requires symmetric padding of the pupil")
+            return np.pad(amplitude, [(int(size // 2),) * 2 for size in extra])
+        xy = np.meshgrid(self.pupil_y.value, self.pupil_x.value, indexing="ij")
+        pitch = pupil.pitch.to_value(u.m)
+        return ndimage.map_coordinates(
+            amplitude, np.array(xy) / pitch + len(amplitude) / 2, order=1,
+        )
 
 
 @dataclass(frozen=True, eq=False)
@@ -391,12 +414,7 @@ class PreparedDm(_PhysicalRecord):
             cutoff = 5e-4
         else:
             sample_x, sample_y = geometry.pupil_x.value, geometry.pupil_y.value
-            weights = geometry.pupil_mask
-            if weights is None:
-                xy = np.meshgrid(sample_y, sample_x, indexing="ij")
-                weights = ndimage.map_coordinates(
-                    amplitude, np.array(xy) / pitch + len(amplitude) / 2, order=1
-                )
+            weights = geometry._tilt_fit_weights(self._pupil)
             cutoff = geometry.fit_cutoff
         tilt = _command_tilt(
             self._axis, self._valid, sample_x, sample_y, weights, self._width

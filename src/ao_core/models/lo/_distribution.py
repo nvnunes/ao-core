@@ -26,12 +26,19 @@ def _readonly_array(
     label: str,
     ndim: int,
 ) -> np.ndarray:
-    array = np.array(value, dtype=dtype, copy=True)
+    array = np.asarray(value, dtype=dtype)
     if array.ndim != ndim or any(size == 0 for size in array.shape):
         raise ValueError(f"{label} must be a non-empty {ndim}D array.")
+    owner = array
+    while isinstance(owner, np.ndarray):
+        owner = owner.base
+    if isinstance(owner, bytes):
+        array = array.view()
+    else:
+        array = np.frombuffer(array.tobytes(), dtype=array.dtype).reshape(array.shape)
     if not np.all(np.isfinite(array)):
         raise ValueError(f"{label} must contain only finite values.")
-    return np.frombuffer(array.tobytes(), dtype=array.dtype).reshape(array.shape)
+    return array
 
 
 def _validate_mixture_weights(weights: np.ndarray) -> None:

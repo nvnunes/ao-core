@@ -136,6 +136,30 @@ configuration and asterism key already identify the observation. A shared
 interpolator allows both HO models to use the same warmed result at matching inputs.
 See [cache usage](scientific-models.md#reusing-preparation-across-requests).
 
+### Cache Layout on Disk
+
+The four scientific revision constants live in `ao_core.models._revisions`.
+The disk cache selects a subdirectory for each entry using the revisions of
+the calculations that prepare it. The examples below use revision 1.
+
+| Directory under a cache root | Cached preparations | Revisions |
+| --- | --- | --- |
+| `ho/ho-1/` | Science and NGS optics and HO PSFs, Reduced sampling optics | HO |
+| `lo/ho1-lo1/` | Analytical LO geometry, guide solution, field covariance, residual coma | HO, LO |
+| `lo-blur/lo1-blur1/` | Precomputed Fourier noise OTF | LO, LO Blur |
+| `sampling-uncertainty/ho1-sampling1/` | Full uncertainty pupil | HO, Sampling Uncertainty |
+
+Increment the owning revision in the same change that makes a stored
+preparation incompatible. For example, a new guide-loop solve bumps
+`LO_REVISION` and selects new LO and LO blur directories. Comments and refactors
+that preserve the stored calculation leave the revisions alone. Changes to
+the serialization contract use the disk format tag.
+
+RAM keys are unchanged. Disk filenames hash the key, retention policy,
+format tag and runtime compatibility fingerprint. Each writable root shares
+one lock and byte budget across revisions, including older entries. Readonly
+roots leave their entries on disk for explicit removal when no longer needed.
+
 ## Git Hook
 
 Bootstrap sets `core.hooksPath` to `.githooks`. The pre-commit hook runs

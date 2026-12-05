@@ -9,7 +9,7 @@ from threading import Event, current_thread
 import numpy as np
 import pytest
 
-from ao_core.models import DiskCache, DiskCachePath, RamCache
+from ao_core.models import DiskCache, DiskCachePath, RamCache, _revisions
 from ao_core.models._disk_cache import _BoundedWriter
 
 
@@ -411,3 +411,75 @@ def test_disk_cache_rejects_multiple_writable_paths_before_opening_them(tmp_path
     with pytest.raises(ValueError, match="at most one writable path"):
         DiskCache(paths=(first, second))
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    "revision, invalidated_groups",
+    [
+        ("HO_REVISION", {"ho", "lo", "sampling-uncertainty"}),
+        ("LO_REVISION", {"lo", "lo-blur"}),
+        ("LO_BLUR_REVISION", {"lo-blur"}),
+        ("SAMPLING_UNCERTAINTY_REVISION", {"sampling-uncertainty"}),
+    ],
+)
+def test_model_revision_invalidates_only_dependent_disk_directories(
+    tmp_path, monkeypatch, revision, invalidated_groups,
+):
+    groups = {
+        "ho": ("science_optics", "ngs_optics", "science_ho_psf", "ngs_ho_psf", "sampling_optics"),
+        "lo": ("lo_geometry", "guide_solution", "field_covariance", "residual_coma"),
+        "lo-blur": ("fourier_noise_otf",),
+        "sampling-uncertainty": ("uncertainty_pupil",),
+    }
+    warmup = DiskCachePath(path=tmp_path, retention="warmup", max_disk_bytes=20_000)
+    seed = DiskCache(paths=(warmup,), max_bytes=0)
+    readonly = replace(warmup, retention="readonly", max_disk_bytes=None)
+    baseline = DiskCache(paths=(readonly,), max_bytes=0)
+    policy = "warmup_only"
+    for entries in groups.values():
+        for name in entries:
+            seed.get_or_compute((name,), lambda: "warmed", policy=policy)
+            assert baseline.get_or_compute((name,), _must_reload, policy=policy) == "warmed"
+
+    monkeypatch.setattr(_revisions, revision, getattr(_revisions, revision) + 1)
+    revised = DiskCache(paths=(readonly,), max_bytes=0)
+    for group, entries in groups.items():
+        for name in entries:
+            key = (policy, (name,))
+            old = baseline._directories[warmup.path]._path(key)
+            new = revised._directories[warmup.path]._path(key)
+            assert old.parent.parent.name == new.parent.parent.name == group
+            assert old.name == new.name
+            miss = group in invalidated_groups
+            assert (old.parent != new.parent) == miss
+            expected = "calculated" if miss else "warmed"
+            assert revised.get_or_compute((name,), lambda: "calculated", policy=policy) == expected
+            assert old.is_file()
+            assert new.is_file() == (not miss)
+
+
+def test_model_revisions_share_one_disk_budget_and_cleanup(tmp_path, monkeypatch):
+    charge = len(pickle.dumps(42, protocol=pickle.HIGHEST_PROTOCOL))
+    cache = DiskCache(tmp_path, max_disk_bytes=4 * charge, max_bytes=0)
+    for name in ("science_optics", "field_covariance", "fourier_noise_otf"):
+        cache.get_or_compute((name,), lambda: 42, policy="ram_and_disk")
+    old = cache._write_directory._path(("ram_and_disk", ("science_optics",)))
+    os.utime(old, (1, 1))
+
+    monkeypatch.setattr(_revisions, "HO_REVISION", _revisions.HO_REVISION + 1)
+    newer = DiskCache(tmp_path, max_disk_bytes=4 * charge, max_bytes=0)
+    newer.get_or_compute(("science_optics",), lambda: 42, policy="ram_and_disk")
+    assert newer.disk_size_bytes == 4 * charge
+    limited = DiskCache(tmp_path, max_disk_bytes=3 * charge, max_bytes=0)
+    assert limited.disk_size_bytes == 3 * charge
+    assert not old.exists()
+
+    new = limited._write_directory._path(("ram_and_disk", ("science_optics",)))
+    unrelated = new.parent / "notes.txt"
+    unrelated.write_text("keep this", encoding="utf-8")
+    with pytest.raises(ValueError, match="contains unrelated files"):
+        limited.clear_disk_cache()
+    assert unrelated.read_text(encoding="utf-8") == "keep this"
+    unrelated.unlink()
+    limited.clear_disk_cache()
+    assert not tmp_path.exists()

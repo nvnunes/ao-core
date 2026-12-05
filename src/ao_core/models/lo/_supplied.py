@@ -76,11 +76,16 @@ class NormalizedCentroidErrorFourierTable:
 class LoInputProvider(Protocol):
     """Look up fitted inputs for `LoBlurModel` for one bound system and atmosphere.
 
-    A Fourier provider can supply a `cache_identity` for its fitted bundle,
+    A Fourier provider can supply a `cache_identity` for its fitted inputs,
     its bound `zenith` and its `calculation_dtype` to enable warmup-only noise
-    OTF caching. Hybrid uses the Fourier bank fingerprint as the bundle
-    identity. The cache applies when the provider and prediction use the
+    OTF caching. The cache applies when the provider and prediction use the
     same precision.
+
+    Optional product identities are `ngs_ho_metrics_fingerprint`,
+    `covariance_fingerprint`, `coma_response_fingerprint`,
+    `sensing_fingerprint` and `reconstructor_noise_fingerprint`. The identities
+    together must cover the fitted inputs used to form the noise OTF. Hybrid
+    uses the Fourier bank fingerprint as `cache_identity`.
     """
 
     @property

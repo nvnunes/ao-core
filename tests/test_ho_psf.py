@@ -177,7 +177,7 @@ def test_full_optics_seeded_by_prediction_are_reused_at_another_point(
     seed = DiskCache(paths=(persistent,), max_bytes=0)
     writer = HoPsfModel(backend=seed_backend, precision=precision, cache=seed)
     seeded = writer.predict(seed_request)
-    assert len(list(persistent.path.glob("*.prepared"))) == 2
+    assert len(list(persistent.path.rglob("*.prepared"))) == 2
 
     def unexpected_preparation(*args, **kwargs):
         raise AssertionError("Fresh cache should load the seeded optics")

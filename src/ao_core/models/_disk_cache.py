@@ -3,20 +3,21 @@
 import logging
 import os
 import pickle
+import re
 import sys
 from collections.abc import Iterable
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from functools import cache
-from hashlib import sha256
 from importlib.metadata import version
 from pathlib import Path
-from stat import S_ISREG
+from stat import S_ISDIR, S_ISREG
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import Lock, Thread
 from typing import Literal
 from weakref import finalize
 
+from . import _revisions
 from .cache import _DEFAULT_RAM_BYTES, _MISS, RamCache, _cache_key
 
 _LOG = logging.getLogger(__name__)
@@ -24,18 +25,51 @@ _LOCK_NAME = ".ao-core-lock"
 _TEMP_PREFIX = ".ao-core-pending-"
 _ENTRY_SUFFIX = ".prepared"
 _DISK_POLICIES = ("ram_and_disk", "warmup_only")
+_REVISION_NAMES = {
+    "ho": re.compile(r"ho-[0-9]+"),
+    "lo": re.compile(r"ho[0-9]+-lo[0-9]+"),
+    "lo-blur": re.compile(r"lo[0-9]+-blur[0-9]+"),
+    "sampling-uncertainty": re.compile(r"ho[0-9]+-sampling[0-9]+"),
+}
+
+
+def _model_directories():
+    ho = _revisions.HO_REVISION
+    lo = _revisions.LO_REVISION
+    blur = _revisions.LO_BLUR_REVISION
+    sampling = _revisions.SAMPLING_UNCERTAINTY_REVISION
+    ho_entries = (
+        "science_optics", "ngs_optics", "science_ho_psf", "ngs_ho_psf", "sampling_optics",
+    )
+    lo_entries = ("lo_geometry", "guide_solution", "field_covariance", "residual_coma")
+    return {
+        **dict.fromkeys(ho_entries, Path("ho", f"ho-{ho}")),
+        **dict.fromkeys(lo_entries, Path("lo", f"ho{ho}-lo{lo}")),
+        "fourier_noise_otf": Path("lo-blur", f"lo{lo}-blur{blur}"),
+        "uncertainty_pupil": Path("sampling-uncertainty", f"ho{ho}-sampling{sampling}"),
+    }
+
+
+def _open_directory(path, *, dir_fd=None):
+    return os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+
+
+def _owner_controlled_directory(info):
+    return S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and (info.st_mode & 0o022) == 0
+
+
+def _is_cache_directory(path):
+    try:
+        return _owner_controlled_directory(path.lstat())
+    except FileNotFoundError:
+        return False
 
 
 @cache
 def _format_key():
-    """Bind serialized preparations to the calculation code and array runtime."""
-    root = Path(__file__).resolve().parents[1]
-    digest = sha256()
-    for path in sorted(root.rglob("*.py")):
-        digest.update(str(path.relative_to(root)).encode())
-        digest.update(path.read_bytes())
+    """Bind serialized preparations to the format and array runtime."""
     return _cache_key(
-        "ao-core-prepared-1", digest.digest(), sys.implementation.name,
+        "ao-core-prepared-1", sys.implementation.name,
         sys.version_info[:2], sys.byteorder,
         tuple(version(package) for package in ("numpy", "scipy", "astropy")),
     )
@@ -87,17 +121,18 @@ class DiskCachePath:
 class _DiskCacheDirectory:
     """Own the storage and locking for one configured path."""
 
-    def __init__(self, settings):
+    def __init__(self, settings, model_directories):
         self.directory = settings.path
         self.max_disk_bytes = settings.max_disk_bytes
         self.retention = settings.retention
+        self._model_directories = model_directories
         if self.retention != "readonly":
             self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         # Keep the directory inode alive even after the cache path is removed.
-        self._directory_fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        self._directory_fd = _open_directory(self.directory)
         finalize(self, os.close, self._directory_fd)
         self._directory_identity = os.fstat(self._directory_fd)
-        if self._directory_identity.st_uid != os.getuid() or self._directory_identity.st_mode & 0o022:
+        if not _owner_controlled_directory(self._directory_identity):
             raise ValueError("DiskCache requires an owner-controlled directory")
         self._format = _format_key()
         if self.retention == "readonly":
@@ -138,7 +173,11 @@ class _DiskCacheDirectory:
             cache_entries = {path for path, _, _ in self._disk_entries()}
             pending_files = {path for path in self.directory.glob(_TEMP_PREFIX + "*") if path.is_file()}
             cache_files = cache_entries | pending_files | {self.directory / _LOCK_NAME}
-            unrelated = set(self.directory.iterdir()) - cache_files
+            directories = [self.directory]
+            for group, revisions in self._revision_directories():
+                directories.extend((group, *revisions))
+            cache_files.update(directories[1:])
+            unrelated = {path for directory in directories for path in directory.iterdir()} - cache_files
             if unrelated:
                 raise ValueError(f"Disk cache directory contains unrelated files: {self.directory}")
             with TemporaryDirectory(dir=self.directory.parent, prefix=".ao-core-cleanup-") as scratch:
@@ -176,27 +215,62 @@ class _DiskCacheDirectory:
             name = _cache_key(self._format, policy, identity).hex()
         except TypeError:
             return None
-        return self.directory / (name + _ENTRY_SUFFIX)
+        directory = self.directory / self._model_directories.get(identity[0], "")
+        return directory / (name + _ENTRY_SUFFIX)
+
+    def _revision_directories(self):
+        """Find recognised revision directories, including obsolete revisions."""
+        for name, pattern in _REVISION_NAMES.items():
+            group = self.directory / name
+            if _is_cache_directory(group):
+                yield group, tuple(
+                    directory for directory in group.glob("*")
+                    if pattern.fullmatch(directory.name) and _is_cache_directory(directory)
+                )
+
+    def _entry_directories(self):
+        yield self.directory
+        for _, revisions in self._revision_directories():
+            yield from revisions
+
+    @contextmanager
+    def _entry_directory_fd(self, directory, *, create=False):
+        """Open each directory relative to the trusted root without following symlinks."""
+        with ExitStack() as stack:
+            fd = self._directory_fd
+            for part in directory.relative_to(self.directory).parts:
+                if create:
+                    try:
+                        os.mkdir(part, mode=0o700, dir_fd=fd)
+                    except FileExistsError:
+                        pass
+                fd = _open_directory(part, dir_fd=fd)
+                stack.callback(os.close, fd)
+                if not _owner_controlled_directory(os.fstat(fd)):
+                    raise PermissionError(f"DiskCache requires an owner-controlled directory: {directory}")
+            yield fd
 
     def _disk_entries(self):
         if not self._owns_disk_directory():
             return
-        for path in self.directory.glob("*" + _ENTRY_SUFFIX):
-            if len(path.stem) != 64 or any(ch not in "0123456789abcdef" for ch in path.stem):
-                continue
-            try:
-                info = path.lstat()
-            except FileNotFoundError:
-                continue
-            if S_ISREG(info.st_mode):
-                yield path, info.st_size, info.st_mtime_ns
+        for directory in self._entry_directories():
+            for path in directory.glob("*" + _ENTRY_SUFFIX):
+                if len(path.stem) != 64 or any(ch not in "0123456789abcdef" for ch in path.stem):
+                    continue
+                try:
+                    info = path.lstat()
+                except FileNotFoundError:
+                    continue
+                if S_ISREG(info.st_mode):
+                    yield path, info.st_size, info.st_mtime_ns
 
     def _load(self, key):
         path = self._path(key)
         if path is None or not self._owns_disk_directory():
             return _MISS
         try:
-            entry_fd = os.open(path.name, os.O_RDONLY, dir_fd=self._directory_fd)
+            with self._entry_directory_fd(path.parent) as directory_fd:
+                entry_fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory_fd)
             with os.fdopen(entry_fd, "rb") as stream:
                 try:
                     value = pickle.load(stream)
@@ -217,12 +291,21 @@ class _DiskCacheDirectory:
         if self.retention != "lru":
             return
         with self._reservation() as reserved:
-            if reserved and os.path.samestat(opened, path.stat()):
-                path.unlink()
+            if reserved:
+                with self._entry_directory_fd(path.parent) as directory_fd:
+                    info = os.stat(path.name, dir_fd=directory_fd, follow_symlinks=False)
+                    if os.path.samestat(opened, info):
+                        os.unlink(path.name, dir_fd=directory_fd)
 
     def _contains(self, key):
         path = self._path(key)
-        return path is not None and self._owns_disk_directory() and path.is_file()
+        if path is None or not self._owns_disk_directory():
+            return False
+        try:
+            with self._entry_directory_fd(path.parent) as directory_fd:
+                return S_ISREG(os.stat(path.name, dir_fd=directory_fd, follow_symlinks=False).st_mode)
+        except OSError:
+            return False
 
     def _spill(self, key, value):
         path = self._path(key)
@@ -235,7 +318,8 @@ class _DiskCacheDirectory:
                     return
                 self._discard_pending_files()
                 available = self.max_disk_bytes - self.disk_size_bytes
-                required = self._write_entry(path, value, available)
+                with self._entry_directory_fd(path.parent, create=True) as directory_fd:
+                    required = self._write_entry(path.name, directory_fd, value, available)
         except (OSError, pickle.PicklingError, AttributeError, TypeError):
             _LOG.debug("Could not spill prepared entry %s", path, exc_info=True)
         if self.retention == "lru" and required is not None and required <= self.max_disk_bytes:
@@ -246,7 +330,7 @@ class _DiskCacheDirectory:
         for path in self.directory.glob(_TEMP_PREFIX + "*"):
             path.unlink(missing_ok=True)
 
-    def _write_entry(self, path, value, available):
+    def _write_entry(self, name, directory_fd, value, available):
         with NamedTemporaryFile(dir=self.directory, prefix=_TEMP_PREFIX, delete=False) as temp:
             pending = Path(temp.name)
             try:
@@ -255,7 +339,7 @@ class _DiskCacheDirectory:
                 if writer.serialized_bytes > available:
                     return writer.serialized_bytes
                 temp.close()
-                pending.replace(path)
+                os.replace(pending.name, name, src_dir_fd=self._directory_fd, dst_dir_fd=directory_fd)
             finally:
                 pending.unlink(missing_ok=True)
 
@@ -336,8 +420,9 @@ class DiskCache(RamCache):
         if len(writable) > 1:
             raise ValueError("DiskCache accepts at most one writable path")
         self.directory = writable[0] if writable else None
+        model_directories = _model_directories()
         self._directories = {
-            path: _DiskCacheDirectory(settings) for path, settings in settings_by_path.items()
+            path: _DiskCacheDirectory(settings, model_directories) for path, settings in settings_by_path.items()
         }
         self._write_directory = self._directories.get(self.directory)
 

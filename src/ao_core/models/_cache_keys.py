@@ -21,6 +21,11 @@ class _ConfigurationKeys:
     science_control: bytes
     lo_control: bytes
     ngs_ho: tuple | None = None
+    interpolate_ngs_ho_metrics: str | None = None
+    lookup_covariance: str | None = None
+    lookup_coma_response: str | None = None
+    lookup_sensing: str | None = None
+    lookup_reconstructor_noise: str | None = None
     lookup_fourier_centroid_error: str | None = None
 
     def lo_loop(self, controller=None) -> bytes:
@@ -154,11 +159,20 @@ class CacheKeys:
         lookup_fourier_centroid_error = None
         if getattr(fitted_lo_lookup, "calculation_dtype", None) == self.precision:
             lookup_fourier_centroid_error = getattr(fitted_lo_lookup, "cache_identity", None)
-        if lookup_fourier_centroid_error is not None:
-            zenith_angle = float(fitted_lo_lookup.zenith.to_value(u.deg))
+        fourier_lookup = fitted_lo_lookup if lookup_fourier_centroid_error is not None else None
+        if fourier_lookup is not None:
+            zenith_angle = float(fourier_lookup.zenith.to_value(u.deg))
             object.__setattr__(self, "zenith_angle", zenith_angle)
         keys = replace(
-            self.keys, ngs_ho=ngs_ho,
+            self.keys,
+            ngs_ho=ngs_ho,
+            interpolate_ngs_ho_metrics=getattr(fourier_lookup, "ngs_ho_metrics_fingerprint", None),
+            lookup_covariance=getattr(fourier_lookup, "covariance_fingerprint", None),
+            lookup_coma_response=getattr(fourier_lookup, "coma_response_fingerprint", None),
+            lookup_sensing=getattr(fourier_lookup, "sensing_fingerprint", None),
+            lookup_reconstructor_noise=getattr(
+                fourier_lookup, "reconstructor_noise_fingerprint", None,
+            ),
             lookup_fourier_centroid_error=lookup_fourier_centroid_error,
         )
         object.__setattr__(self, "keys", keys)
@@ -226,6 +240,11 @@ class CacheKeys:
     def fourier_noise_otf(self, *, asterism, padded_side, pixel_scale) -> CacheKey:
         return (
             "fourier_noise_otf",
+            self.keys.interpolate_ngs_ho_metrics,
+            self.keys.lookup_covariance,
+            self.keys.lookup_coma_response,
+            self.keys.lookup_sensing,
+            self.keys.lookup_reconstructor_noise,
             self.keys.lookup_fourier_centroid_error,
             self.zenith_angle,
             asterism,

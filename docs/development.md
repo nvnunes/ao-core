@@ -226,11 +226,14 @@ result directly.
 
 - **Numerical agreement.** Keep parity tests with the calculation they
   compare. Call the CPU and accelerator methods directly at the
-  smallest practical calculation boundary. Give them the same
-  prepared inputs and settings at matched precision and compare their
-  outputs at an agreed tolerance. When the intended configurations use
-  different precisions, also compare their scientific outputs against the
-  CPU float64 reference.
+  smallest practical calculation boundary. Parametrize meaningful cases.
+  Share prepared inputs, numerical settings, precision, and any sampled
+  draws. Check output shape, units where applicable, and values with
+  calculation-specific tolerances. Use an absolute tolerance where values
+  can approach zero. Compare scientific outputs across precisions separately.
+  The pupil metric covariance example compares the quadratic contraction
+  at float32 and checks the Sobol remainder with identical draws. See
+  `tests/parity/test_sampling.py`.
 - **Dispatch behavior.** Put shared dispatcher tests in
   `tests/dispatch/test_contract.py`. Use small stand-in methods to verify
   which callable runs and what arguments it receives. Check that an unavailable
@@ -240,7 +243,12 @@ result directly.
 - **Workflow wiring.** Put dispatch wiring tests in
   `tests/dispatch/test_<area>.py`, for example `tests/dispatch/test_ho.py`.
   Exercise the normal model entry point and verify that it reaches the
-  intended method. Run the standard project checks in [Testing](testing.md).
+  intended method. The pupil metric dispatch tests observe the Metal
+  calls and exercise CPU fallback. See
+  `tests/dispatch/test_pupil_metric_dispatch.py`.
+
+Run the standard project checks in [Testing](testing.md), including the
+slow dispatch tests when checking a backend that supports them.
 
 ## Git Hook
 

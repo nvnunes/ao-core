@@ -140,19 +140,39 @@ def test_sobol_draws_at_cdf_limits_use_pairs_with_nonzero_probability():
         np.testing.assert_array_equal(indices, expected)
 
 
-def test_metal_gaussian_contraction_matches_cpu_with_identical_quartets():
+@pytest.mark.parametrize("lag", [0, 1], ids=["zero-lag", "nonzero-lag"])
+def test_pupil_metric_quadratic_cpu_and_metal_agree_float32(lag):
     torch = pytest.importorskip("torch")
     if not torch.backends.mps.is_available():
         pytest.skip("Metal is unavailable")
-    from ao_core.models._all_order import (
-        RemainderQuadrature,
-        quadratic_covariance,
-        quadratic_response,
-    )
-    from ao_core.models._metal_covariance import (
-        MpsQuadraticCovariance,
-        MpsRemainderQuadrature,
-    )
+    from ao_core.models._all_order import quadratic_covariance, quadratic_response
+    from ao_core.models._metal_covariance import MpsQuadraticCovariance
+
+    covariances, weights = gaussian_pupil_fixture()
+    covariance64 = covariances[:, lag]
+    first64, second64 = quadratic_response(weights)
+    covariance = covariance64.astype(np.float32)
+    first = first64.astype(np.float32)
+    second = second64.astype(np.float32)
+
+    cpu = quadratic_covariance(covariance, first, second)
+    metal = MpsQuadraticCovariance(first, second)
+    actual = np.array([metal(item) for item in covariance])
+
+    assert actual.shape == cpu.shape == (len(covariance), len(weights))
+    assert cpu.dtype == np.float32
+    np.testing.assert_allclose(actual, cpu, rtol=2e-6, atol=1e-9)
+
+    cpu64 = quadratic_covariance(covariance64, first64, second64)
+    np.testing.assert_allclose(actual, cpu64, rtol=2e-6, atol=1e-9)
+
+
+def test_pupil_metric_metal_sobol_matches_cpu_with_identical_quartets():
+    torch = pytest.importorskip("torch")
+    if not torch.backends.mps.is_available():
+        pytest.skip("Metal is unavailable")
+    from ao_core.models._all_order import RemainderQuadrature
+    from ao_core.models._metal_covariance import MpsRemainderQuadrature
 
     covariances, weights = gaussian_pupil_fixture()
     shared = np.broadcast_to(weights, (len(covariances), *weights.shape))
@@ -164,20 +184,12 @@ def test_metal_gaussian_contraction_matches_cpu_with_identical_quartets():
     )
     if metal is None:
         pytest.skip("Metal Sobol layout is unavailable for these draws")
-    kernels = quadratic_response(weights)
-    quadratic = MpsQuadraticCovariance(*kernels)
     for lag in range(2):
         expected = quadrature.evaluate(covariances[:, lag], **options)
         actual = metal(covariances[:, lag])
         for value, reference in zip(actual, expected, strict=True):
+            assert value.shape == reference.shape == (options["replicates"], *shared.shape[:2])
             assert np.linalg.norm(value - reference) <= 2e-6 * np.linalg.norm(reference)
-        analytic = np.array([quadratic(item) for item in covariances[:, lag]])
-        np.testing.assert_allclose(
-            analytic,
-            quadratic_covariance(covariances[:, lag], *kernels),
-            rtol=2e-6,
-            atol=1e-9,
-        )
 
 
 def test_fast_covariance_matches_direct_pupil_pairs_through_order_six():

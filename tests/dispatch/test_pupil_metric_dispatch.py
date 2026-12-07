@@ -50,13 +50,12 @@ def test_pupil_metric_lags_uses_mps(pupil_metric_case, monkeypatch, bad_metal_re
 
     from ao_core.models import _metal_covariance
 
-    prepare = _metal_covariance.MpsQuadraticCovariance
-    devices = []
+    quadratic = _metal_covariance.MpsQuadraticCovariance.__call__
+    quadratic_devices = []
 
-    def prepare_mps(first, second):
-        result = prepare(first, second)
-        devices.append(result.first.device.type)
-        return result
+    def mps_quadratic(self, covariance):
+        quadratic_devices.append(self.first.device.type)
+        return quadratic(self, covariance)
 
     remainders = []
     evaluate = _metal_covariance.MpsRemainderQuadrature.__call__
@@ -68,11 +67,11 @@ def test_pupil_metric_lags_uses_mps(pupil_metric_case, monkeypatch, bad_metal_re
             fine = np.full_like(fine, np.nan)
         return fine, coarse
 
-    monkeypatch.setattr(_metal_covariance, "MpsQuadraticCovariance", prepare_mps)
+    monkeypatch.setattr(_metal_covariance.MpsQuadraticCovariance, "__call__", mps_quadratic)
     monkeypatch.setattr(_metal_covariance.MpsRemainderQuadrature, "__call__", evaluate_remainder)
     cpu = pupil_metric_case("cpu")
     mps = pupil_metric_case("mps")
-    assert devices == ["mps"]
+    assert quadratic_devices == ["mps"] * 3
     assert remainders == ["mps"] * (1 if bad_metal_remainder else 2)
     np.testing.assert_allclose(mps, cpu, rtol=1e-5, atol=0)
 

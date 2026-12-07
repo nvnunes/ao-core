@@ -23,3 +23,9 @@
 
 - Use the repository-local `./.conda` environment for development and checks.
 - Follow [Testing](docs/testing.md) before concluding substantial work.
+- Require a corresponding test that checks numerical outputs for every
+  `dispatch()` call site. Follow the test layout in
+  [Backend Dispatch](docs/development.md#backend-dispatch).
+- Make slow dispatch tests opt-in so the default suite skips them.
+- Skip hardware-dependent comparisons unless all backends required by the
+  test are available.

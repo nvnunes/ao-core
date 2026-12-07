@@ -58,3 +58,4 @@ version = {attr = "ao_core._version.__version__"}
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["slow_dispatch: slow numerical test for a dispatched calculation"]

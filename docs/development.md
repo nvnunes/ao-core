@@ -183,6 +183,65 @@ full cache cleanup. To reuse files stored in hashed entry directories, stop
 cache users and rename each directory to its entry name under the same model
 revision. The filenames stay the same.
 
+## Backend Dispatch
+
+### Orchestrate the Calculation
+
+Keep the sequence of calculations visible in the CPU orchestrator. Call
+CPU-only steps directly. Use `dispatch()` for a step with multiple backend
+methods. Pass state as ordinary arguments and results and let the workflow
+manage reuse and lifetime.
+
+### Call the Dispatcher
+
+Pass the backend, resolved precision, and method mapping positionally.
+This example prepares metric weights on CPU and dispatches the covariance
+calculation.
+
+```python
+from ao_core.models._dispatch import dispatch
+
+weights = prepare_metric_weights(pupil)
+methods = {
+    ("cpu", "float64"): metric_covariance_cpu,
+    ("cpu", "float32"): metric_covariance_cpu,
+    ("mps", "float32"): metric_covariance_mps,
+}
+result = dispatch(backend, precision, methods, covariance, weights=weights)
+```
+
+Each dispatched calculation provides a CPU method for every precision it
+supports. Accelerator methods are optional for each pair. Dispatch uses
+the requested pair when its method and backend are available. Otherwise
+it uses CPU at the same precision.
+
+Dispatch discards any `precision` in the forwarded keyword arguments.
+It passes the positional precision as a keyword only to a method that
+explicitly declares a keyword-capable `precision` parameter. A shared CPU
+method can declare `*, precision`. A method with a fixed precision can omit
+it. Dispatch forwards the remaining arguments and returns the method's
+result directly.
+
+### Test Backend Methods and Dispatch
+
+- **Numerical agreement.** Keep parity tests with the calculation they
+  compare. Call the CPU and accelerator methods directly at the
+  smallest practical calculation boundary. Give them the same
+  prepared inputs and settings at matched precision and compare their
+  outputs at an agreed tolerance. When the intended configurations use
+  different precisions, also compare their scientific outputs against the
+  CPU float64 reference.
+- **Dispatch behavior.** Put shared dispatcher tests in
+  `tests/dispatch/test_contract.py`. Use small stand-in methods to verify
+  which callable runs and what arguments it receives. Check that an unavailable
+  accelerator falls back to CPU at the same precision. Check precision
+  forwarding for a method that declares it and one that omits it. Include
+  a conflicting `precision` keyword to verify the positional value wins.
+- **Workflow wiring.** Put dispatch wiring tests in
+  `tests/dispatch/test_<area>.py`, for example `tests/dispatch/test_ho.py`.
+  Exercise the normal model entry point and verify that it reaches the
+  intended method. Run the standard project checks in [Testing](testing.md).
+
 ## Git Hook
 
 Bootstrap sets `core.hooksPath` to `.githooks`. The pre-commit hook runs

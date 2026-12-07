@@ -24,3 +24,16 @@ For packaging changes, inspect the source distribution and wheel, then install
 the wheel and import `ao_core` in an isolated environment outside the source
 checkout. Check that the wheel includes `py.typed` and that the source
 distribution includes the project docs and bootstrap script.
+
+## Slow Backend Dispatch Tests
+
+Mark slow dispatch tests with `@pytest.mark.slow_dispatch`. The default
+suite skips these tests. To include them, run:
+
+```bash
+./.conda/bin/python -m pytest -q --run-slow-dispatch
+```
+
+Hardware-dependent comparisons still skip if a required backend is
+unavailable. See [Backend Dispatch](development.md#backend-dispatch) for
+the test layout and how to compare methods.

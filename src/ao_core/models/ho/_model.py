@@ -1322,13 +1322,12 @@ class HoPsfModel:
     def _cpu_field_covariances(state, sky_directions, directions, *, precision):
         """Fit and contract each group of directions serially on CPU."""
         reconstructor = state.correction.science_reconstructor
+        science_fit = None
+        if state.science_shape is not None:
+            science_fit = reconstructor._bind_directional_fit(state.science_shape)
         for start in range(0, len(directions), state.batch_size):
             batch = slice(start, start + state.batch_size)
-            weights = None
-            if state.science_shape is not None:
-                weights = reconstructor._directional_matrices(
-                    sky_directions[batch], state.science_shape,
-                )
+            weights = science_fit(sky_directions[batch]) if science_fit is not None else None
             footprints = layer_footprints(state.correction.layers, directions[batch])
             cross = state.phase_command_cross(footprints, weights, precision=precision)
             yield batch, weights, cross, state.optics

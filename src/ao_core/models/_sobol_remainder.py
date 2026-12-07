@@ -49,8 +49,7 @@ def _decode_one(cdf, offsets, bounds, draw, lookup):
     return a, b, c, d
 
 
-def _add_quartet(total, covariances, weights, probability, a, b, c, d):
-    multiplier = 4 / (probability[a, b] * probability[c, d])
+def _add_quartet(total, covariances, weights, a, b, c, d):
     for variant in range(len(covariances)):
         covariance = covariances[variant]
         k = covariance[a, c] - covariance[a, d] - covariance[b, c] + covariance[b, d]
@@ -65,18 +64,18 @@ def _add_quartet(total, covariances, weights, probability, a, b, c, d):
         for metric in range(weights.shape[1]):
             left, right = weights[variant, metric, a, b], weights[variant, metric, c, d]
             total[variant, metric] += (
-                left.real * right.real * multiplier * even
-                + left.imag * right.imag * multiplier * odd
+                left.real * right.real * even
+                + left.imag * right.imag * odd
             )
 
 
 def _sum_fused(
-    covariances, weights, probability, cdf, offsets, bounds, draws, lookup, decode, add
+    covariances, weights, cdf, offsets, bounds, draws, lookup, decode, add
 ):
     total = np.zeros(weights.shape[:2])
     for i in range(len(draws)):
         a, b, c, d = decode(cdf, offsets, bounds, draws[i], lookup)
-        add(total, covariances, weights, probability, a, b, c, d)
+        add(total, covariances, weights, a, b, c, d)
     return total
 
 
@@ -86,10 +85,10 @@ def _decode_fused(cdf, offsets, bounds, draws, indices, lookup, decode):
         indices[i, 0], indices[i, 1], indices[i, 2], indices[i, 3] = a, b, c, d
 
 
-def _sum_decoded_fused(covariances, weights, probability, indices, add):
+def _sum_decoded_fused(covariances, weights, indices, add):
     total = np.zeros(weights.shape[:2])
     for a, b, c, d in indices:
-        add(total, covariances, weights, probability, a, b, c, d)
+        add(total, covariances, weights, a, b, c, d)
     return total
 
 
@@ -107,15 +106,14 @@ def _decode_numpy(cdf, offsets, bounds, draws, indices):
     indices[:, 0], indices[:, 1], indices[:, 2], indices[:, 3] = aa, bb, cc, dd
 
 
-def _sum_numpy(covariances, weights, probability, cdf, offsets, bounds, draws):
+def _sum_numpy(covariances, weights, cdf, offsets, bounds, draws):
     indices = np.empty((len(draws), 4), dtype=np.intp)
     _decode_numpy(cdf, offsets, bounds, draws, indices)
-    return _sum_decoded_numpy(covariances, weights, probability, indices)
+    return _sum_decoded_numpy(covariances, weights, indices)
 
 
-def _sum_decoded_numpy(covariances, weights, probability, indices):
+def _sum_decoded_numpy(covariances, weights, indices):
     aa, bb, cc, dd = indices.T
-    multiplier = 4 / (probability[aa, bb] * probability[cc, dd])
     left, right = weights[:, :, aa, bb], weights[:, :, cc, dd]
     k = (
         covariances[:, aa, cc]
@@ -131,8 +129,8 @@ def _sum_decoded_numpy(covariances, weights, probability, indices):
     even[small] = z2**2 / 24 * (1 + z2 / 30 * (1 + z2 / 56 * (1 + z2 / 90)))
     odd[small] = z * z2 / 6 * (1 + z2 / 20 * (1 + z2 / 42 * (1 + z2 / 72)))
     return (
-        (left.real * right.real * multiplier * even[:, None])
-        + (left.imag * right.imag * multiplier * odd[:, None])
+        (left.real * right.real * even[:, None])
+        + (left.imag * right.imag * odd[:, None])
     ).sum(axis=-1)
 
 
@@ -149,11 +147,10 @@ def _compiled_functions():
     decode_block = njit(nogil=True)(_decode_fused)
     sum_block = njit(nogil=True)(_sum_decoded_fused)
 
-    def accumulate(covariances, weights, probability, cdf, offsets, bounds, draws):
+    def accumulate(covariances, weights, cdf, offsets, bounds, draws):
         return fused(
             covariances,
             weights,
-            probability,
             cdf,
             offsets,
             bounds,
@@ -166,8 +163,8 @@ def _compiled_functions():
     def decode_indices(cdf, offsets, bounds, draws, indices):
         decode_block(cdf, offsets, bounds, draws, indices, lookup, decode)
 
-    def accumulate_indices(covariances, weights, probability, indices):
-        return sum_block(covariances, weights, probability, indices, add)
+    def accumulate_indices(covariances, weights, indices):
+        return sum_block(covariances, weights, indices, add)
 
     return accumulate, decode_indices, accumulate_indices
 

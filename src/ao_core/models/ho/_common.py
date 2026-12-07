@@ -26,7 +26,6 @@ from ._components import (
 from ._covariance import _slope_response, sensor_mean_rows
 from ._responses import GaussianDm, PreparedDm, PreparedWfs, ShackHartmannWfs
 
-_COMA_PROJECTION_TILE = 4096
 _PHASE_COMMAND_BUFFER_BYTES = 256 * 1024**2
 
 
@@ -291,13 +290,11 @@ def project_common_correction(
         inversion_floor=inversion_floor,
         estimator_regularization=estimator_regularization,
     )
-    projection = np.zeros(
-        (modes.shape[1], len(correction.common_dm.actuator_positions))
-    )
-    for start in range(0, len(coordinates), _COMA_PROJECTION_TILE):
-        part = slice(start, start + _COMA_PROJECTION_TILE)
-        phase = correction.common_dm.phase_response(coordinates[part] * u.m)
-        projection += modes[part].T @ phase
+    x, x_index = np.unique(coordinates[:, 0], return_inverse=True)
+    y, y_index = np.unique(coordinates[:, 1], return_inverse=True)
+    weights = np.zeros((modes.shape[1], len(y), len(x)), dtype=modes.dtype)
+    weights[:, y_index, x_index] = modes.T
+    projection = correction.common_dm._project_modes(x, y, weights)
 
     lenslets = correction.sensing._lenslets
     weights = correction.common_rows

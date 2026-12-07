@@ -5,7 +5,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 from astropy import units as u
-from scipy.ndimage import spline_filter
+from scipy.ndimage import map_coordinates, spline_filter
 
 from ao_core.models import FullPsfModel
 from ao_core.models.control import FixedGainIntegrator, TipTiltControl
@@ -118,6 +118,11 @@ def test_fourier_centroid_error_blur_preserves_joint_shift_and_sign():
         distribution.noise_otf(side=fft_side, pixel_scale=pixel_scale),
         expected_otf, atol=1e-8, rtol=0,
     )
+    odd_frequency = np.fft.fftfreq(fft_side - 1, d=6)
+    np.testing.assert_allclose(
+        distribution.noise_otf(side=fft_side - 1, pixel_scale=pixel_scale),
+        characteristic(odd_frequency, -scale * errors), atol=1e-8, rtol=0,
+    )
     ho_psfs = np.zeros((1, 16, 16))
     ho_psfs[0, 8, 8] = 1
     expected_psfs = ho_psfs.copy()
@@ -132,6 +137,21 @@ def test_fourier_centroid_error_blur_preserves_joint_shift_and_sign():
     )
     with pytest.raises(ValueError, match="frequency query exceeds the table band"):
         distribution.noise_otf(side=fft_side, pixel_scale=2 * u.mas)
+
+    asymmetric = table.coefficients.copy()
+    asymmetric[:100] += 0.05j
+    supplied = replace(distribution, tables=(replace(table, coefficients=asymmetric),))
+    frequency = np.fft.fftfreq(fft_side, d=6)
+    fx, fy = np.meshgrid(frequency, frequency)
+    frequencies = np.column_stack((fx.ravel(), fy.ravel()))
+    expected = np.ones(len(frequencies), dtype=complex)
+    for response in supplied.responses[0]:
+        coordinates = (frequencies @ response).T[::-1] / spacing + len(asymmetric) // 2
+        expected *= map_coordinates(asymmetric, coordinates, order=3, prefilter=False)
+    np.testing.assert_allclose(
+        supplied.noise_otf(side=fft_side, pixel_scale=pixel_scale),
+        expected.reshape(fft_side, fft_side), atol=1e-13, rtol=0,
+    )
 
 
 def test_centroid_fourier_table_from_samples_centres_paired_errors():

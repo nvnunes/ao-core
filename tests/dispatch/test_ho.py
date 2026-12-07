@@ -1,6 +1,7 @@
 """Exercise Full HO field selection through the public prediction call."""
 
 from dataclasses import replace
+from functools import partial
 from unittest.mock import patch
 
 import numpy as np
@@ -26,6 +27,42 @@ def test_requested_mps_field_falls_back_before_device_allocation(corrected_confi
     with patch.object(model, "_mps_workspace", side_effect=AssertionError("allocated on fallback")):
         actual = model.predict(request)
     np.testing.assert_array_equal(actual.psfs, expected.psfs)
+    assert actual.full_flux == expected.full_flux
+
+
+def test_cpu_field_fits_several_groups_with_one_bound_fitter(corrected_config, monkeypatch):
+    directions = [[0, 0], [12, 3], [-24, 8]] * u.arcsec
+    sources = replace(corrected_config.science_sources, directions=directions)
+    request = HoPsfRequest(config=replace(corrected_config, science_sources=sources))
+    model = HoPsfModel(backend="cpu", precision="float64")
+    bind = _PreparedPhaseFit._bind_directional_fit
+
+    def bind_standard(reconstructor, shape):
+        return partial(reconstructor._directional_matrices, shape=shape)
+
+    with patch.object(_PreparedPhaseFit, "_bind_directional_fit", bind_standard):
+        expected = model.predict(request)
+
+    bindings = []
+    groups = []
+
+    def bind_once(reconstructor, shape):
+        bindings.append(shape)
+        fit = bind(reconstructor, shape)
+
+        def predict(points):
+            groups.append(points.to_value(u.arcsec))
+            return fit(points)
+
+        return predict
+
+    monkeypatch.setattr(_model, "_phase_command_batch_size", lambda *_: 1)
+    monkeypatch.setattr(_PreparedPhaseFit, "_bind_directional_fit", bind_once)
+    actual = model.predict(request)
+    assert len(bindings) == 1
+    assert [len(group) for group in groups] == [1, 1, 1]
+    np.testing.assert_allclose(np.concatenate(groups), directions.value, rtol=1e-14, atol=0)
+    np.testing.assert_allclose(actual.psfs, expected.psfs, rtol=1e-11, atol=1e-11)
     assert actual.full_flux == expected.full_flux
 
 

@@ -105,6 +105,10 @@ class RemainderQuadrature:
         search = pair_search_tables(marginal_cdf, conditional_cdf)
         self.proposal = matrix
         self.search = search
+        # Split 4 / (p[a,b] * p[c,d]) between the two fixed pair weights.
+        self._weights = np.zeros(weights.shape, dtype=np.result_type(weights, np.float64))
+        np.divide(weights, matrix, out=self._weights, where=matrix > 0)
+        self._weights *= 2
         self._decoded = None
 
     @property
@@ -122,7 +126,6 @@ class RemainderQuadrature:
     def evaluate(
         self,
         covariances,
-        weights,
         power,
         replicates,
         seed,
@@ -136,10 +139,10 @@ class RemainderQuadrature:
         shift used for each replicate. [SciPy Sobol documentation](https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.qmc.Sobol.html)
         """
         accumulate = quartet_accumulator()
-        matrix, search = self.proposal, self.search
+        weights, search = self._weights, self.search
         count = 1 << power
         coarse_count = count // 4
-        dtype = np.uint16 if len(matrix) <= 65536 else np.uint32
+        dtype = np.uint16 if len(self.proposal) <= 65536 else np.uint32
         cache = None
         if (
             reuse_draws
@@ -175,7 +178,6 @@ class RemainderQuadrature:
                         subtotal = accumulate(
                             covariances,
                             weights,
-                            matrix,
                             *search,
                             net.random(stop - start),
                         )
@@ -183,7 +185,7 @@ class RemainderQuadrature:
                         block = indices[start:stop]
                         if cache[replicate] is None:
                             decode(*search, net.random(stop - start), block)
-                        subtotal = sum_indices(covariances, weights, matrix, block)
+                        subtotal = sum_indices(covariances, weights, block)
                     estimates += subtotal
                     if lower == 0:
                         coarse += subtotal
@@ -203,7 +205,7 @@ class RemainderQuadrature:
 def remainder_draws(covariances, weights, power, replicates, seed, *, workers=1):
     """Integrate orders three and above at zero lag."""
     return RemainderQuadrature(covariances, weights).evaluate(
-        covariances, weights, power, replicates, seed, workers=workers
+        covariances, power, replicates, seed, workers=workers
     )
 
 

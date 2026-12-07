@@ -52,6 +52,11 @@ def covariance_kernel(spectrum, side):
     return (fft.ifft2(fold_spectrum(spectrum, side)) * side**2).real
 
 
+def cubic_spline_prefilter(modes, side):
+    """Undo the periodic cubic spline's sampled [1, 4, 1]/6 response."""
+    return 3 / (2 + np.cos(2 * np.pi * modes / side))
+
+
 def piston_filter(diameter, radial_frequency):
     """Return the piston-rejection power factor for a circular aperture.
 
@@ -158,6 +163,14 @@ def mirror_phase_fit(cells, lenslet_pitch, centres, width, tilt_projection, cuto
     return MirrorPhaseFit(points, tilt_projection @ fit)
 
 
+def _crop_stencil(matrix, indices):
+    """Relabel the existing stencil entries on a subset of the coefficient axis."""
+    return csr_matrix(
+        (matrix.data, np.searchsorted(indices, matrix.indices), matrix.indptr),
+        shape=(matrix.shape[0], len(indices)),
+    )
+
+
 class CovarianceQueries:
     """Sample separable lag kernels from pupil-minus-lenslet coordinates."""
 
@@ -184,12 +197,18 @@ class CovarianceQueries:
             self.blocks.append((self.y[first:last], selected, indices))
 
     def evaluate(self, kernels, origin, cone_scale, output):
-        """Apply stencils in the dtype shared by the kernels and output."""
+        """Apply the stencils to only the coefficients they reference."""
         points_x = self._x_stencil(origin[0], cone_scale, output.dtype)
+        columns = np.unique(points_x.indices)
+        points_x = _crop_stencil(points_x, columns)
         for y, selected, indices in self.blocks:
             points_y = self._y_stencil(y, origin[1], cone_scale, output.dtype)
+            rows = np.unique(points_y.indices)
+            points_y = _crop_stencil(points_y, rows)
             for direction, kernel in enumerate(kernels):
-                values = points_x @ (points_y @ kernel.T).T
+                coefficients = kernel.T[np.ix_(rows, columns)]
+                along_y = np.ascontiguousarray((points_y @ coefficients).T)
+                values = points_x @ along_y
                 output[direction, selected] = values.ravel()[indices]
 
     def _x_stencil(self, offset, cone_scale, dtype):
@@ -364,8 +383,7 @@ class CroppedDirectionalFit:
         self.frequency = (2j * np.pi) * grid.fx[1:, 0]
         self.x_bins = modes % grid.kernel_side
         self.positive = slice(half - 1, None)
-        # A periodic cubic spline's coefficients undo the [1, 4, 1]/6 filter.
-        prefilter = 3 / (2 + np.cos(2 * np.pi * modes / grid.kernel_side))
+        prefilter = cubic_spline_prefilter(modes, grid.kernel_side)
         self.layers = tuple(self._prepare_layer(layer, prefilter) for layer in layers)
         self.buffer = np.zeros((half, grid.kernel_side), dtype=np.complex128)
 
@@ -398,18 +416,11 @@ class CroppedDirectionalFit:
             spectra=spectra,
             x_indices=x_indices,
             y_indices=y_indices,
-            x_stencils=tuple(self._crop_stencil(matrix, x_indices) for matrix in x_stencils),
+            x_stencils=tuple(_crop_stencil(matrix, x_indices) for matrix in x_stencils),
             y_groups=tuple(
-                tuple((self._crop_stencil(matrix, y_indices), guides) for matrix, guides in groups)
+                tuple((_crop_stencil(matrix, y_indices), guides) for matrix, guides in groups)
                 for groups in y_groups
             ),
-        )
-
-    @staticmethod
-    def _crop_stencil(matrix, indices):
-        return csr_matrix(
-            (matrix.data, np.searchsorted(indices, matrix.indices), matrix.indptr),
-            shape=(matrix.shape[0], len(indices)),
         )
 
     def _kernels(self, layer, direction):

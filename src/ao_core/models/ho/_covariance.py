@@ -14,6 +14,7 @@ from scipy import ndimage
 from ._reconstruction import (
     CovarianceQueries,
     covariance_kernel,
+    cubic_spline_prefilter,
     fourier_sum,
 )
 
@@ -163,15 +164,16 @@ class ScienceCommandQueries:
 
 def slope_kernels(layer, transfer, tilt_modes, side, dtype):
     """Prepare periodic spline coefficients for the phase and pupil fit."""
-
-    def prepare(spectrum):
-        return ndimage.spline_filter(
-            covariance_kernel(spectrum, side), mode="grid-wrap"
-        ).astype(dtype, copy=False)
-
     spectra = layer.power * layer.gradient.conj() * np.conj(transfer)
-    phase = [prepare(spectrum) for spectrum in spectra]
-    fit = [[prepare(spectrum * mode) for spectrum in spectra] for mode in tilt_modes]
+    count = spectra.shape[-1]
+    prefilter = cubic_spline_prefilter(np.arange(count) - count // 2, side)
+    spectra *= prefilter[:, None] * prefilter
+
+    def coefficients(spectrum):
+        return np.ascontiguousarray(covariance_kernel(spectrum, side), dtype=dtype)
+
+    phase = [coefficients(spectrum) for spectrum in spectra]
+    fit = [[coefficients(spectrum * mode) for spectrum in spectra] for mode in tilt_modes]
     return phase, fit
 
 

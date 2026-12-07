@@ -1,5 +1,6 @@
 """Propagate pupil phase covariance through PSF metric responses."""
 
+from functools import partial
 from itertools import chain
 
 import numpy as np
@@ -15,13 +16,10 @@ from ._all_order import (
 from ._dispatch import dispatch
 
 
-def _prepare_cpu_remainder(quadrature, weights, reuse_draws):
-    model_weights = weights[None]
-
+def _prepare_cpu_remainder(quadrature, reuse_draws):
     def evaluate(frame, covariance):
         return quadrature.evaluate(
             covariance[None],
-            model_weights,
             SOBOL_POWER,
             SOBOL_REPLICATES,
             SOBOL_SEED,
@@ -32,9 +30,7 @@ def _prepare_cpu_remainder(quadrature, weights, reuse_draws):
     return evaluate
 
 
-def _prepare_cpu_metric_covariance(
-    first, second, quadrature, weights, reuse_draws, *, precision
-):
+def _prepare_cpu_metric_covariance(first, second, quadrature, reuse_draws, *, precision):
     dtype = np.dtype(precision)
     first = first.astype(dtype, copy=False)
     second = second.astype(dtype, copy=False)
@@ -42,13 +38,13 @@ def _prepare_cpu_metric_covariance(
     def contract(covariance):
         return quadratic_covariance(covariance.astype(dtype, copy=False), first, second)
 
-    return contract, _prepare_cpu_remainder(quadrature, weights, reuse_draws)
+    return contract, _prepare_cpu_remainder(quadrature, reuse_draws)
 
 
-def _prepare_mps_metric_covariance(first, second, quadrature, weights, reuse_draws):
+def _prepare_mps_metric_covariance(first, second, quadrature, reuse_draws, *, weights):
     from ._metal_covariance import MpsQuadraticCovariance, MpsRemainderQuadrature
 
-    evaluate_cpu = _prepare_cpu_remainder(quadrature, weights, reuse_draws)
+    evaluate_cpu = _prepare_cpu_remainder(quadrature, reuse_draws)
     evaluate_metal = None
 
     def evaluate(frame, covariance):
@@ -79,11 +75,11 @@ def pupil_metric_lags(indices, pupil_lags, kernels, coherence, *, device):
     methods = {
         ("cpu", "float32"): _prepare_cpu_metric_covariance,
         ("cpu", "float64"): _prepare_cpu_metric_covariance,
-        ("mps", "float32"): _prepare_mps_metric_covariance,
+        ("mps", "float32"): partial(_prepare_mps_metric_covariance, weights=weights),
     }
     quadrature = RemainderQuadrature(zero[None], weights[None])
     quadratic, remainder = dispatch(
-        device, precision, methods, first, second, quadrature, weights, len(indices) > 1,
+        device, precision, methods, first, second, quadrature, len(indices) > 1,
     )
     del first, second
 

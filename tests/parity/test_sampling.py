@@ -107,9 +107,9 @@ def test_cached_sobol_draws_match_direct_evaluation():
     options = {"power": 14, "replicates": 4, "seed": 20261105}
     for lag in range(2):
         actual = quadrature.evaluate(
-            covariances[:, lag], shared, **options, reuse_draws=True
+            covariances[:, lag], **options, reuse_draws=True
         )
-        repeat = quadrature.evaluate(covariances[:, lag], shared, **options)
+        repeat = quadrature.evaluate(covariances[:, lag], **options)
         np.testing.assert_array_equal(actual, repeat)
         _, expected = pair_covariances(covariances[:, lag], weights)
         assert np.linalg.norm(
@@ -158,7 +158,7 @@ def test_metal_gaussian_contraction_matches_cpu_with_identical_quartets():
     shared = np.broadcast_to(weights, (len(covariances), *weights.shape))
     quadrature = RemainderQuadrature(covariances[:, 0], shared)
     options = {"power": 12, "replicates": 4, "seed": 20261105, "reuse_draws": True}
-    quadrature.evaluate(covariances[:, 0], shared, **options)
+    quadrature.evaluate(covariances[:, 0], **options)
     metal = MpsRemainderQuadrature.prepare(
         quadrature.metal_indices, weights, quadrature.proposal, len(covariances)
     )
@@ -167,7 +167,7 @@ def test_metal_gaussian_contraction_matches_cpu_with_identical_quartets():
     kernels = quadratic_response(weights)
     quadratic = MpsQuadraticCovariance(*kernels)
     for lag in range(2):
-        expected = quadrature.evaluate(covariances[:, lag], shared, **options)
+        expected = quadrature.evaluate(covariances[:, lag], **options)
         actual = metal(covariances[:, lag])
         for value, reference in zip(actual, expected, strict=True):
             assert np.linalg.norm(value - reference) <= 2e-6 * np.linalg.norm(reference)

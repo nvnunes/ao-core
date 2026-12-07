@@ -11,8 +11,7 @@ from typing import Literal
 import numpy as np
 from astropy import units as u
 from scipy.interpolate import RectBivariateSpline, make_interp_spline
-from scipy.special import erfcx, log_ndtr, ndtr
-from scipy.stats import poisson
+from scipy.special import erfcx, gammaln, log_ndtr, ndtr, xlogy
 
 from ._units import _count
 
@@ -221,6 +220,15 @@ def _centroid_count_bins(photons):
     return int(np.ceil(photons + 12 * np.sqrt(photons + 1) + 30)) + 1
 
 
+def _poisson_probabilities(counts, flux):
+    """Evaluate the Poisson PMF on validated nonnegative counts and rates."""
+    probability = xlogy(counts, flux)
+    probability -= gammaln(counts + 1)
+    probability -= flux
+    np.exp(probability, out=probability)
+    return probability
+
+
 class DirectCentroid:
     """Integrate moments and mean-response Jacobians for supplied pixel fluxes.
 
@@ -338,7 +346,7 @@ class DirectCentroid:
             _, clipped_mean, _ = clipped_normal_laplace(
                 self.counts, [0.0], sigma=self.read_noise, threshold=0.0
             )
-            probability = poisson.pmf(self.counts, flux[bright, :, None])
+            probability = _poisson_probabilities(self.counts, flux[bright, :, None])
             total[bright] = (probability @ clipped_mean[:, 0]).sum(axis=1)
         levels = np.full(len(flux), -1, dtype=int)
         levels[bright] = np.floor(np.log2(total[bright] / 1000.0)).astype(int)
@@ -380,7 +388,7 @@ class DirectCentroid:
             )
             conditional = tuple(x[:-1] for x in values)
             differences = tuple(np.diff(x, axis=0) for x in values[:2])
-        probability = poisson.pmf(self.counts[None], flux.reshape(-1, 1))
+        probability = _poisson_probabilities(self.counts, flux.reshape(-1, 1))
         np.testing.assert_allclose(probability.sum(axis=1), 1, atol=1e-12)
         shape = (*flux.shape, len(times))
         m0, m1, m2 = [(probability @ x).reshape(shape) for x in conditional]

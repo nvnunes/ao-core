@@ -5,6 +5,7 @@ import pytest
 from astropy import units as u
 from scipy.integrate import quad
 from scipy.linalg import cho_factor
+from scipy.ndimage import map_coordinates, spline_filter
 
 from ao_core.models.config import (
     DeformableMirrorConfig,
@@ -19,6 +20,7 @@ from ao_core.models.ho._atmosphere import (
     science_azimuths,
 )
 from ao_core.models.ho._chromatic import chromatic_power, refraction_power, refractivity
+from ao_core.models.ho._covariance import slope_kernels
 from ao_core.models.ho._optics import (
     InvalidCovarianceOptics,
     OpticalPupil,
@@ -28,6 +30,8 @@ from ao_core.models.ho._optics import (
     precision_probe_pairs,
 )
 from ao_core.models.ho._reconstruction import (
+    CovarianceQueries,
+    covariance_kernel,
     footprint_shift,
     fourier_sum,
     gaussian_slopes,
@@ -35,6 +39,45 @@ from ao_core.models.ho._reconstruction import (
     solve_commands,
 )
 from ao_core.models.ho._static import OriginalMapOptics
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_cropped_spline_queries_match_periodic_interpolation(dtype):
+    rng = np.random.default_rng(41)
+    side, period = 32, 12
+    points = np.array([[-3.1, 2.7], [0.0, -3.5], [3.1, 0.0], [-3.1, -3.5]])
+    cells = np.array([[-1.1, -0.8], [1.1, -0.8], [1.1, 0.8]])
+    origin, cone_scale = np.array([0.43, -0.65]), 0.85
+    kernels = rng.normal(size=(2, side, side)).astype(dtype)
+    output = np.empty((len(kernels), len(points), len(cells)), dtype=dtype)
+    queries = CovarianceQueries(points, cells, side, period)
+    queries.evaluate(kernels, origin, cone_scale, output)
+
+    lags = (points[:, None] + origin - cone_scale * cells) * (side / period)
+    expected = np.array([
+        map_coordinates(kernel, lags.transpose(2, 0, 1), order=3, mode="grid-wrap", prefilter=False)
+        for kernel in kernels
+    ])
+    np.testing.assert_allclose(
+        output, expected, rtol=0, atol=8 * np.finfo(dtype).eps,
+    )
+
+
+@pytest.mark.parametrize("side", [8, 24])
+def test_spectral_spline_coefficients_match_periodic_spatial_filter(side):
+    rng = np.random.default_rng(182)
+    count = 16
+    power = rng.random((count, count))
+    gradient = rng.normal(size=(2, count, count)) + 1j * rng.normal(size=(2, count, count))
+    transfer = np.exp(1j * rng.normal(size=(count, count)))
+    tilt_modes = rng.normal(size=(2, count, count)) + 1j * rng.normal(size=(2, count, count))
+    layer = SimpleNamespace(power=power, gradient=gradient)
+    phase, fit = slope_kernels(layer, transfer, tilt_modes, side, np.float64)
+    spectra = power * gradient.conj() * transfer.conj()
+    for coefficients, mode in zip([phase, *fit], [1, *tilt_modes], strict=True):
+        for actual, spectrum in zip(coefficients, spectra, strict=True):
+            expected = spline_filter(covariance_kernel(spectrum * mode, side), mode="grid-wrap")
+            np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-11)
 
 
 @pytest.mark.parametrize(("count", "size"), [(12, 3), (11, 3), (19, 4)])

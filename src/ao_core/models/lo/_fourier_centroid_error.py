@@ -30,6 +30,11 @@ def _noise_covariance(value, label):
     return covariance
 
 
+def _conjugate_symmetric(coefficients):
+    tolerance = 64 * np.finfo(float).eps * np.max(np.abs(coefficients))
+    return np.allclose(coefficients, coefficients[::-1, ::-1].conj(), rtol=0, atol=tolerance)
+
+
 @dataclass(frozen=True, kw_only=True, eq=False)
 class CentroidErrorFourierTable(_PhysicalRecord):
     """One guide star's centred joint x/y centroid-error distribution.
@@ -186,8 +191,17 @@ class FourierCentroidErrorDistribution(_PhysicalRecord):
         if pixel <= 0:
             raise ValueError("pixel_scale must be positive.")
         frequency = np.fft.fftfreq(side, d=pixel)
-        fx, fy = np.meshgrid(frequency, frequency)
-        frequencies = np.column_stack((fx.ravel(), fy.ravel()))
+        conjugate_symmetric = all(_conjugate_symmetric(table.coefficients) for table in self.tables)
+        row, column = np.indices((side, side))
+        if conjugate_symmetric:
+            opposite_row, opposite_column = (-row) % side, (-column) % side
+            selected = row * side + column <= opposite_row * side + opposite_column
+            if side % 2 == 0:
+                # The FFT grid has a negative Nyquist frequency but no positive partner.
+                selected |= (row == side // 2) | (column == side // 2)
+            frequencies = np.column_stack((frequency[column[selected]], frequency[row[selected]]))
+        else:
+            frequencies = np.column_stack((frequency[column.ravel()], frequency[row.ravel()]))
         otf = np.ones(len(frequencies), dtype=np.complex128)
         for table, responses in zip(self.tables, self.responses, strict=True):
             centre = len(table.coefficients) // 2
@@ -199,7 +213,12 @@ class FourierCentroidErrorDistribution(_PhysicalRecord):
                     raise ValueError("Centroid-error frequency query exceeds the table band.")
                 coordinates = query.T[::-1] / spacing + centre
                 otf *= map_coordinates(table.coefficients, coordinates, order=3, prefilter=False)
-        return otf.reshape(side, side)
+        if not conjugate_symmetric:
+            return otf.reshape(side, side)
+        full = np.empty((side, side), dtype=otf.dtype)
+        full[selected] = otf
+        full[~selected] = full[opposite_row[~selected], opposite_column[~selected]].conj()
+        return full
 
 
 def _matched_responses(

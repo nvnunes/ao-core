@@ -24,11 +24,7 @@ from ._temporal_pupil import _ATMOSPHERIC_LAG_CACHE, _PUPIL_LAG_TILE
 from .atmosphere import project_atmosphere
 from .ho import _model as ho_model
 from .ho._atmosphere import AtmosphericPhaseModel
-from .ho._common import (
-    _COMA_PROJECTION_TILE,
-    _phase_command_batch_size,
-    prepare_sensing,
-)
+from .ho._common import _phase_command_batch_size, prepare_sensing
 from .ho._model import _guide_image_sampling
 from .ho._optics import optical_pupil_width
 from .ho._reduced import _reduced_sampling_nodes, has_directional_modal_correction
@@ -56,7 +52,6 @@ class BatchBufferPlan:
         self, model, config, lo_settings, inputs, outputs, frame_counts, grid, dt
     ):
         self.model = model.model
-        self.backend = model.backend
         self.itemsize = np.dtype(model.precision).itemsize
         self.config = config
         self.inputs = inputs
@@ -155,17 +150,18 @@ class BatchBufferPlan:
         # Slope prior, factorizations, raw lag moments and the two-stage slope blocks.
         slope_matrices = slopes**2 * _REAL * (5 if stages == 1 else 14)
         width = optical_pupil_width(native * pitch, period, optical_side)
-        mirror_basis = actuators * (
-            _COMA_PROJECTION_TILE * _REAL
-            if projection_only
-            else width**2 * (3 * _REAL + self.itemsize)
-        )
+        if projection_only:
+            # Pupil mode weights, Gaussian axis responses and the first contraction.
+            mirror_basis = (
+                _COMA_AXES * native**2 + (2 + _COMA_AXES) * native * actuators
+            ) * _REAL
+        else:
+            mirror_basis = actuators * width**2 * (3 * _REAL + self.itemsize)
         mirror_basis += actuators * slopes * (2 * _REAL + self.itemsize)
         if stages == 2:
-            # Bound the two spline planes and the lookahead's half spectra.
+            # Bound the two spline planes and the cropped fitter's half spectra.
             slope_matrices += 2 * fft_side**2 * self.itemsize
-            if self.backend == "mps":
-                slope_matrices += self.layers * spectral_side**2 * _COMPLEX
+            slope_matrices += self.layers * spectral_side**2 * _COMPLEX
         fft = fft_side**2 * (_REAL + 2 * _COMPLEX)
         if original_map:
             fine = original_map_side(
@@ -312,7 +308,8 @@ class BatchBufferPlan:
         )
         quadrature = decoded if lags > 1 and decoded <= SOBOL_INDEX_CACHE_BYTES else 0
         quadrature += 4 * SOBOL_BLOCK_SIZE * 4 * _REAL
-        metric_matrices = points**2 * (4 * _REAL + (1 + 2 * _METRICS) * _COMPLEX)
+        # The CPU Sobol integrand retains one importance-weighted matrix per metric.
+        metric_matrices = points**2 * (4 * _REAL + (1 + 3 * _METRICS) * _COMPLEX)
         return (
             responses
             + atmospheric

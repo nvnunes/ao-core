@@ -391,15 +391,20 @@ class PreparedDm(_PhysicalRecord):
             lenslets.offsets,
         )
 
+    def _project_modes(self, x, y, weights):
+        """Project Gaussian actuators onto modes weighted on a Cartesian pupil."""
+        centres_x, centres_y = self.actuator_positions.to_value(u.m).T
+        response_x = np.exp(-((self._width * (x[:, None] - centres_x)) ** 2))
+        response_y = np.exp(-((self._width * (y[:, None] - centres_y)) ** 2))
+        return np.einsum(
+            "ya,iyx,xa->ia", response_y, weights, response_x, optimize=True
+        )
+
     def _projected_phase(self, pupil):
-        centres = self.actuator_positions.value
         basis = self.phase_response(u.Quantity(pupil.points, u.m, copy=False))
         if not len(pupil.tilt_fit):
             return basis
-        xyz = np.exp(-((self._width * (pupil.fit_axis[:, None, None] - centres)) ** 2))
-        moments = np.einsum(
-            "ya,iyx,xa->ia", xyz[..., 1], pupil.tilt_fit, xyz[..., 0], optimize=True
-        )
+        moments = self._project_modes(pupil.fit_axis, pupil.fit_axis, pupil.tilt_fit)
         return basis - pupil.ramps.T @ moments
 
     def _phase_fit(self, sensing):

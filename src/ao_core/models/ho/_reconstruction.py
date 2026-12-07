@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import numpy as np
 from scipy import fft, linalg, ndimage, special
 from scipy.signal import CZT
+from scipy.sparse import csr_matrix
 
 from .._lag_transfer import cubic_stencil
 from ..atmosphere import von_karman_spectrum
@@ -184,42 +185,22 @@ class CovarianceQueries:
 
     def evaluate(self, kernels, origin, cone_scale, output):
         """Apply stencils in the dtype shared by the kernels and output."""
-        x = self.x[:, None] + origin[0] - cone_scale * self.cell_x
-        points_x = cubic_stencil(x * self.scale, self.side).astype(
-            output.dtype, copy=False
-        )
+        points_x = self._x_stencil(origin[0], cone_scale, output.dtype)
         for y, selected, indices in self.blocks:
             points_y = self._y_stencil(y, origin[1], cone_scale, output.dtype)
             for direction, kernel in enumerate(kernels):
                 values = points_x @ (points_y @ kernel.T).T
                 output[direction, selected] = values.ravel()[indices]
 
+    def _x_stencil(self, offset, cone_scale, dtype):
+        coordinates = self.x[:, None] + offset - cone_scale * self.cell_x
+        return cubic_stencil(coordinates * self.scale, self.side).astype(dtype, copy=False)
+
     def _y_stencil(self, y, offset, cone_scale, dtype):
         coordinates = y[:, None] + offset - cone_scale * self.cell_y
         return cubic_stencil(coordinates * self.scale, self.side).astype(
             dtype, copy=False
         )
-
-    def evaluate_group(self, kernels, origins, cone_scale, output):
-        """Query contiguous [y, x] planes and reuse identical y passes."""
-        x = self.x[None, :, None] + origins[:, 0, None, None] - cone_scale * self.cell_x
-        matrices = [
-            cubic_stencil(coordinates * self.scale, self.side).astype(
-                output.dtype, copy=False
-            )
-            for coordinates in x
-        ]
-        guides_by_y = {}
-        for guide, offset in enumerate(origins[:, 1]):
-            guides_by_y.setdefault(offset, []).append(guide)
-        for y, selected, indices in self.blocks:
-            for offset, guides in guides_by_y.items():
-                points_y = self._y_stencil(y, offset, cone_scale, output.dtype)
-                for axis, kernel in enumerate(kernels):
-                    columns = np.ascontiguousarray((points_y @ kernel).T)
-                    for guide in guides:
-                        values = matrices[guide] @ columns
-                        output[axis, guide, selected] = values.ravel()[indices]
 
 
 def slope_matrix(values, lenslets):
@@ -356,65 +337,119 @@ def _command_kernels(grid, layer, field_filter, dtype):
     ]
 
 
-class DirectionalCommandFit:
-    """Prepare the science DM prior once and query translated lenslet lags.
+@dataclass
+class _CroppedFitLayer:
+    height: float
+    spectra: np.ndarray
+    x_indices: np.ndarray
+    y_indices: np.ndarray
+    x_stencils: tuple[csr_matrix, ...]
+    y_groups: tuple
+    ground_cross: np.ndarray | None = None
 
-    The cached splines and ground-layer cross moments follow the
-    project-authored P3 finiteActuator directional fit. Only one CPU worker
-    uses the scratch array and the ground-layer cache during a prediction.
-    """
+
+class CroppedDirectionalFit:
+    """Fit the science DM with the standard Fourier shift and cropped spline planes."""
 
     def __init__(self, grid, layers, lenslets, phase_fit, factor, dtype):
-        self.layers = layers
         self.phase_fit = phase_fit
         self.factor = factor
-        self.queries = CovarianceQueries(
-            phase_fit.points, lenslets.cells, grid.kernel_side, grid.period
-        )
-        # The first sparse pass consumes rows in y. Store that orientation
-        # once so SciPy can flatten each plane without a copy on every pass.
-        self.kernels = [
-            [
-                np.ascontiguousarray(kernel.T)
-                for kernel in _command_kernels(grid, layer, 1, dtype)
-            ]
-            for layer in layers
-        ]
+        self.dtype = dtype
         self.cells = len(lenslets.cells)
-        self.guides = len(lenslets.offsets)
-        self.shape = (len(phase_fit.points), 2 * self.guides * self.cells)
-        bytes_per_guide = 2 * self.shape[0] * self.cells * np.dtype(dtype).itemsize
-        self.group_size = min(self.guides, max(1, (32 * 1024**2) // bytes_per_guide))
-        self.sample = np.empty(
-            (2, self.group_size, self.shape[0], self.cells), dtype=dtype
+        self.shape = len(phase_fit.points), lenslets.slope_count
+        self.queries = CovarianceQueries(phase_fit.points, lenslets.cells, grid.kernel_side, grid.period)
+        count = len(grid.fx)
+        half = count // 2
+        modes = np.arange(1, count) - half
+        self.frequency = (2j * np.pi) * grid.fx[1:, 0]
+        self.x_bins = modes % grid.kernel_side
+        self.positive = slice(half - 1, None)
+        # A periodic cubic spline's coefficients undo the [1, 4, 1]/6 filter.
+        prefilter = 3 / (2 + np.cos(2 * np.pi * modes / grid.kernel_side))
+        self.layers = tuple(self._prepare_layer(layer, prefilter) for layer in layers)
+        self.buffer = np.zeros((half, grid.kernel_side), dtype=np.complex128)
+
+    def _prepare_layer(self, layer, prefilter):
+        query = self.queries
+        dtype = self.dtype
+        origins = -layer.footprints
+        x_stencils = [query._x_stencil(x, layer.cone_scale, dtype) for x in origins[:, 0]]
+        guides_by_y = {}
+        for guide, y in enumerate(origins[:, 1]):
+            guides_by_y.setdefault(y, []).append(guide)
+        y_groups = [
+            [(query._y_stencil(rows, y, layer.cone_scale, dtype), guides)
+             for y, guides in guides_by_y.items()]
+            for rows, _, _ in query.blocks
+        ]
+        x_indices = np.unique(np.concatenate([matrix.indices for matrix in x_stencils]))
+        y_indices = np.unique(np.concatenate([
+            matrix.indices for groups in y_groups for matrix, _ in groups
+        ]))
+
+        # The atmospheric grid zeros its outer negative-frequency row and column.
+        # Keep the Hermitian part so a real inverse FFT matches the standard real part.
+        spectrum = layer.power[1:, 1:] * layer.gradient[:, 1:, 1:].conj()
+        positive = self.positive
+        spectra = 0.5 * (spectrum[:, :, positive] + spectrum[:, ::-1, ::-1][:, :, positive].conj())
+        spectra *= prefilter[:, None] * prefilter[positive]
+        return _CroppedFitLayer(
+            height=layer.height,
+            spectra=spectra,
+            x_indices=x_indices,
+            y_indices=y_indices,
+            x_stencils=tuple(self._crop_stencil(matrix, x_indices) for matrix in x_stencils),
+            y_groups=tuple(
+                tuple((self._crop_stencil(matrix, y_indices), guides) for matrix, guides in groups)
+                for groups in y_groups
+            ),
         )
-        self.ground_cross = {}
 
-    def fit_batch(self, directions):
-        return [self._fit(direction) for direction in directions]
+    @staticmethod
+    def _crop_stencil(matrix, indices):
+        return csr_matrix(
+            (matrix.data, np.searchsorted(indices, matrix.indices), matrix.indptr),
+            shape=(matrix.shape[0], len(indices)),
+        )
 
-    def _fit(self, direction):
-        cross = np.zeros(self.shape)
-        for index, (layer, kernels) in enumerate(
-            zip(self.layers, self.kernels, strict=True)
-        ):
-            if index in self.ground_cross:
-                cross += self.ground_cross[index]
-                continue
-            target = cross if layer.height != 0 else np.zeros_like(cross)
-            origins = layer.height * direction - layer.footprints
-            for first in range(0, self.guides, self.group_size):
-                last = min(first + self.group_size, self.guides)
-                group = self.sample[:, : last - first]
-                self.queries.evaluate_group(
-                    kernels, origins[first:last], layer.cone_scale, group
-                )
-                for guide, values in enumerate(group.swapaxes(0, 1), start=first):
-                    start = 2 * guide * self.cells
-                    target[:, start : start + 2 * self.cells] += values.transpose(
-                        1, 0, 2
-                    ).reshape(self.shape[0], 2 * self.cells)
-            if layer.height == 0:
-                self.ground_cross[index] = target
-                cross += target
-        return solve_commands(self.factor, self.phase_fit.projection @ cross)
+    def _kernels(self, layer, direction):
+        shift = layer.height * direction
+        x_phase = np.exp(self.frequency * shift[0])
+        y_phase = np.exp(self.frequency[self.positive] * shift[1])
+        kernels = []
+        for spectrum in layer.spectra:
+            self.buffer[:, self.x_bins] = ((spectrum * x_phase[:, None]) * y_phase).T
+            # Transform the occupied frequency rows, then only the x samples
+            # needed by the sparse stencils. Both transforms use the full grid.
+            along_x = fft.ifft(self.buffer, norm="forward", workers=2)
+            spatial = fft.irfft(
+                along_x[:, layer.x_indices].T, n=self.queries.side, norm="forward", workers=2,
+            )
+            kernels.append(np.ascontiguousarray(spatial[:, layer.y_indices].T, dtype=self.dtype))
+        return kernels
+
+    def _add_cross_moments(self, layer, direction, cross):
+        kernels = self._kernels(layer, direction)
+        for (_, selected, indices), groups in zip(self.queries.blocks, layer.y_groups, strict=True):
+            for points_y, guides in groups:
+                for axis, kernel in enumerate(kernels):
+                    columns = np.ascontiguousarray((points_y @ kernel).T)
+                    for guide in guides:
+                        values = layer.x_stencils[guide] @ columns
+                        start = (2 * guide + axis) * self.cells
+                        cross[selected, start : start + self.cells] += values.ravel()[indices]
+
+    def __call__(self, directions):
+        matrices = []
+        for direction in directions:
+            cross = np.zeros(self.shape)
+            for layer in self.layers:
+                if layer.height != 0:
+                    self._add_cross_moments(layer, direction, cross)
+                    continue
+                if layer.ground_cross is None:
+                    layer.ground_cross = np.zeros(self.shape)
+                    self._add_cross_moments(layer, direction, layer.ground_cross)
+                cross += layer.ground_cross
+            matrices.append(solve_commands(self.factor, self.phase_fit.projection @ cross))
+        return matrices

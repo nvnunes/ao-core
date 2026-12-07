@@ -1,5 +1,7 @@
 """Verify backend selection and numerical agreement for pupil metric covariance."""
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
@@ -73,3 +75,44 @@ def test_pupil_metric_lags_uses_mps(pupil_metric_case, monkeypatch, bad_metal_re
     assert devices == ["mps"]
     assert remainders == ["mps"] * (1 if bad_metal_remainder else 2)
     np.testing.assert_allclose(mps, cpu, rtol=1e-5, atol=0)
+
+
+@pytest.mark.slow_dispatch
+@pytest.mark.parametrize("layout", [
+    SimpleNamespace(thread_execution_width=512, max_threads_per_threadgroup=1024),
+    SimpleNamespace(thread_execution_width=32, max_threads_per_threadgroup=16),
+    None,
+], ids=["unaligned-coarse-net", "threadgroup-too-small", "shader-unavailable"])
+def test_incompatible_sobol_layout_keeps_quadratic_on_mps(
+    pupil_metric_case, monkeypatch, layout
+):
+    torch = pytest.importorskip("torch")
+    if not torch.backends.mps.is_available():
+        pytest.skip("Metal is unavailable")
+    from ao_core.models import _metal_covariance
+
+    expected = pupil_metric_case("cpu")
+    quadrature_lags = []
+    quadratic_devices = []
+    quadrature = _metric_covariance.RemainderQuadrature.evaluate
+    quadratic = _metal_covariance.MpsQuadraticCovariance.__call__
+
+    def cpu_remainder(self, covariances, *args, **kwargs):
+        quadrature_lags.append(covariances)
+        return quadrature(self, covariances, *args, **kwargs)
+
+    def mps_quadratic(self, covariance):
+        quadratic_devices.append(self.first.device.type)
+        return quadratic(self, covariance)
+
+    def reject_gpu_remainder(*args, **kwargs):
+        pytest.fail("Allocated a Metal Sobol evaluator for an incompatible layout")
+
+    monkeypatch.setattr(_metal_covariance, "_quartet_kernel", lambda: layout)
+    monkeypatch.setattr(_metal_covariance.MpsRemainderQuadrature, "__init__", reject_gpu_remainder)
+    monkeypatch.setattr(_metal_covariance.MpsQuadraticCovariance, "__call__", mps_quadratic)
+    monkeypatch.setattr(_metric_covariance.RemainderQuadrature, "evaluate", cpu_remainder)
+
+    np.testing.assert_allclose(pupil_metric_case("mps"), expected, rtol=1e-5, atol=0)
+    assert quadratic_devices == ["mps"] * 3
+    assert len(quadrature_lags) == 3

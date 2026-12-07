@@ -58,7 +58,10 @@ kernel void accumulate_quartets(device const ushort4* samples,
 
 @lru_cache(maxsize=1)
 def _quartet_kernel():
-    return torch.mps.compile_shader(_SOBOL_SHADER).accumulate_quartets
+    compile_shader = getattr(torch.mps, "compile_shader", None)
+    if callable(compile_shader):
+        return compile_shader(_SOBOL_SHADER).accumulate_quartets
+    return None
 
 
 class MpsQuadraticCovariance:
@@ -86,13 +89,31 @@ class MpsQuadraticCovariance:
 class MpsRemainderQuadrature:
     """Reuse one point's Sobol draws and metric weights across its sampled lags.
 
-    Each Metal SIMD group reduces 32 consecutive terms. The CPU combines
-    these partial sums in float64 without mixing scrambles or the coarse net.
+    Each Metal SIMD group reduces one consecutive block of terms. The CPU
+    combines these partial sums in float64 within each scramble and coarse net.
     """
 
-    def __init__(self, indices, weights, probability, variants):
-        self.kernel = _quartet_kernel()
+    @classmethod
+    def prepare(cls, indices, weights, probability, variants):
+        """Prepare the kernel when both integration boundaries align with SIMD groups."""
+        kernel = _quartet_kernel()
+        width = getattr(kernel, "thread_execution_width", 0)
+        count = len(indices[0])
+        coarse = count // 4
+        if width <= 0 or coarse == 0 or count % width or coarse % width:
+            return None
+        limit = getattr(kernel, "max_threads_per_threadgroup", 0)
+        groups = min(limit // width, max(1, 256 // width))
+        if groups < 1:
+            return None
+        return cls(kernel, indices, weights, probability, variants, width, groups * width)
+
+    def __init__(self, kernel, indices, weights, probability, variants, width, group_size):
+        self.kernel = kernel
+        self.group_size = group_size
         self.replicates, self.count = len(indices), len(indices[0])
+        self.coarse_count = self.count // 4
+        self.coarse_groups = self.coarse_count // width
         self.nodes = len(probability)
         draws = np.stack(indices).view(np.int16)
         self.indices = torch.as_tensor(draws, device="mps")
@@ -104,7 +125,7 @@ class MpsRemainderQuadrature:
             probability, dtype=torch.float32, device="mps"
         )
         self.partial = torch.empty(
-            (variants, 3, self.replicates, self.count // 32),
+            (variants, 3, self.replicates, self.count // width),
             dtype=torch.float32,
             device="mps",
         )
@@ -123,11 +144,10 @@ class MpsRemainderQuadrature:
             variants,
             draws,
             threads=draws,
-            group_size=256,
+            group_size=self.group_size,
         )
         partial = self.partial[:variants].cpu().numpy()
         fine = partial.sum(axis=-1, dtype=np.float64) / self.count
-        coarse = partial[..., : self.count // 128].sum(axis=-1, dtype=np.float64) / (
-            self.count // 4
-        )
+        coarse = partial[..., : self.coarse_groups].sum(axis=-1, dtype=np.float64)
+        coarse /= self.coarse_count
         return fine.transpose(2, 0, 1), coarse.transpose(2, 0, 1)

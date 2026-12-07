@@ -62,7 +62,9 @@ def _prepare_mps_metric_covariance(first, second, quadrature, weights, reuse_dra
         fine, coarse = evaluate_cpu(frame, covariance)
         # The CPU zero-lag evaluation prepares the draws reused on Metal.
         if frame == 0 and reuse_draws and (draws := quadrature.metal_indices) is not None:
-            evaluate_metal = MpsRemainderQuadrature(draws, weights, quadrature.proposal, 1)
+            evaluate_metal = MpsRemainderQuadrature.prepare(
+                draws, weights, quadrature.proposal, 1,
+            )
         return fine, coarse
 
     return MpsQuadraticCovariance(first, second), evaluate

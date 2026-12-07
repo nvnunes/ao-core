@@ -4,9 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from contextlib import closing
-from copy import copy
 from dataclasses import dataclass, field, replace
-from functools import cached_property, partial
+from functools import cached_property
 from numbers import Real
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol
@@ -631,7 +630,7 @@ class _MpsFullWorkspace:
     queries: MpsScienceCommandQueries
     probe_rows: Tensor
     probe_cross_pairs: np.ndarray
-    science_matrices: Callable | None
+    science_fit: Callable | None
 
 
 class HoPsfModel:
@@ -1308,21 +1307,15 @@ class HoPsfModel:
         field = prepared.field if prepared.original_map is None else prepared.original_map.field
         metal = MpsPupilOptics(pupil, state.working_basis, field)
         rows, cross_pairs = np.unique(state.probe_pairs, return_inverse=True)
-        science_matrices = None
+        science_fit = None
         if state.science_shape is not None:
-            reconstructor = correction.science_reconstructor
-            if self._components is None:
-                # The batched CPU fit owns mutable scratch and layer data.
-                reconstructor = copy(reconstructor)
-            science_matrices = partial(
-                reconstructor._batched_directional_matrices, shape=state.science_shape,
-            )
+            science_fit = correction.science_reconstructor._bind_directional_fit(state.science_shape)
         return _MpsFullWorkspace(
             optics=metal,
             queries=queries,
             probe_rows=metal.x.new_tensor(rows),
             probe_cross_pairs=cross_pairs.reshape(state.probe_pairs.shape),
-            science_matrices=science_matrices,
+            science_fit=science_fit,
         )
 
     @staticmethod
@@ -1345,7 +1338,7 @@ class HoPsfModel:
         workspace = self._mps_workspace(state)
         queries = workspace.queries
         batch_size = min(state.batch_size, queries.direction_batch_size)
-        with _field_batches(sky_directions, batch_size, workspace.science_matrices) as batches:
+        with _field_batches(sky_directions, batch_size, workspace.science_fit) as batches:
             for batch, take_weights in batches:
                 terms = queries.field_terms(directions[batch], modes=state.modes, joint=state.joint)
                 weights = take_weights() if take_weights is not None else None

@@ -56,6 +56,7 @@ class BatchBufferPlan:
         self, model, config, lo_settings, inputs, outputs, frame_counts, grid, dt
     ):
         self.model = model.model
+        self.backend = model.backend
         self.itemsize = np.dtype(model.precision).itemsize
         self.config = config
         self.inputs = inputs
@@ -161,8 +162,10 @@ class BatchBufferPlan:
         )
         mirror_basis += actuators * slopes * (2 * _REAL + self.itemsize)
         if stages == 2:
-            # The directional reconstructor retains two lag kernels per layer.
-            slope_matrices += 2 * self.layers * fft_side**2 * self.itemsize
+            # Bound the two spline planes and the lookahead's half spectra.
+            slope_matrices += 2 * fft_side**2 * self.itemsize
+            if self.backend == "mps":
+                slope_matrices += self.layers * spectral_side**2 * _COMPLEX
         fft = fft_side**2 * (_REAL + 2 * _COMPLEX)
         if original_map:
             fine = original_map_side(

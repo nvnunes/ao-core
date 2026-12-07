@@ -109,11 +109,11 @@ class RemainderQuadrature:
 
     @property
     def metal_indices(self):
-        """Return a complete set of decoded draws eligible for the Metal kernel."""
+        """Return a complete set of decoded draws with 16-bit indices."""
         if self._decoded is not None:
             indices = self._decoded[1]
             if all(
-                item is not None and item.dtype == np.uint16 and len(item) >= 128
+                item is not None and item.dtype == np.uint16
                 for item in indices
             ):
                 return tuple(indices)

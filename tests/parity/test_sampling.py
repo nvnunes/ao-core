@@ -159,9 +159,11 @@ def test_metal_gaussian_contraction_matches_cpu_with_identical_quartets():
     quadrature = RemainderQuadrature(covariances[:, 0], shared)
     options = {"power": 12, "replicates": 4, "seed": 20261105, "reuse_draws": True}
     quadrature.evaluate(covariances[:, 0], shared, **options)
-    metal = MpsRemainderQuadrature(
+    metal = MpsRemainderQuadrature.prepare(
         quadrature.metal_indices, weights, quadrature.proposal, len(covariances)
     )
+    if metal is None:
+        pytest.skip("Metal Sobol layout is unavailable for these draws")
     kernels = quadratic_response(weights)
     quadratic = MpsQuadraticCovariance(*kernels)
     for lag in range(2):

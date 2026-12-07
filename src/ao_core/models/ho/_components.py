@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cached_property, partial
 
 import numpy as np
 from astropy import units as u
@@ -13,7 +13,7 @@ from scipy import linalg
 from ..config import FittingConfig, LoopConfig
 from ..control import polc_transfer
 from ._reconstruction import (
-    DirectionalCommandFit,
+    CroppedDirectionalFit,
     lenslet_covariances,
     phase_slope_covariance,
     solve_commands,
@@ -148,8 +148,8 @@ class PreparedReconstructor(ABC):
             self._prediction_matrix(direction[None], shape) for direction in directions
         ]
 
-    def _batched_directional_matrices(self, directions, shape):
-        return self._directional_matrices(directions, shape)
+    def _bind_directional_fit(self, shape):
+        return partial(self._directional_matrices, shape=shape)
 
 
 class BaseReconstructor(ABC):
@@ -184,28 +184,22 @@ class _PreparedPhaseFit(PreparedReconstructor):
         )
         return solve_commands(self._factor, self._phase_fit.projection @ cross)
 
-    @cached_property
-    def _directional_fit(self):
-        prior = self._prior
-        return DirectionalCommandFit(
-            prior._grid,
-            prior._layers,
-            prior._lenslets,
-            self._phase_fit,
-            self._factor,
-            prior._dtype,
-        )
-
     def _directional_matrices(self, directions, shape):
         return [
             self._matrix(direction[None], None, self._prior._dtype)
             for direction in directions
         ]
 
-    def _batched_directional_matrices(self, directions, shape):
-        return self._directional_fit.fit_batch(
-            tangent_directions(directions.to_value(u.rad))
+    def _bind_directional_fit(self, shape):
+        prior = self._prior
+        fit = CroppedDirectionalFit(
+            prior._grid, prior._layers, prior._lenslets, self._phase_fit, self._factor, prior._dtype,
         )
+
+        def fit_sky_directions(directions):
+            return fit(tangent_directions(directions.to_value(u.rad)))
+
+        return fit_sky_directions
 
 
 class PhaseFitReconstructor(BaseReconstructor):

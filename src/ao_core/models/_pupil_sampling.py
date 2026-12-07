@@ -163,9 +163,12 @@ class PupilSampling:
         """Yield one pupil covariance per lag, including mixed HO–LO terms."""
         context = self.correction
         high, phase = self.field(position) if field is None else field
-        # The restored phase is the tilt-removed atmospheric source minus
-        # the modal HO correction plus the residual LO angular ramp.
-        correction = np.vstack((-residual_tilt / context.scale, high))
+        if residual_tilt is None:
+            correction = high
+            basis = self.basis[:, 2:]
+        else:
+            correction = np.vstack((-residual_tilt / context.scale, high))
+            basis = self.basis
         blocks = half_plane_correction_lags(
             phase,
             correction,
@@ -179,9 +182,8 @@ class PupilSampling:
             atmosphere = self.atmosphere_at_frame(int(frame))[self.pairs]
             atmosphere = self._remove_tilt(self._remove_tilt(atmosphere).T).T
             left, right = self._remove_tilt(left), self._remove_tilt(right)
-            basis = self.basis
             phase = atmosphere + (basis @ modal - left) @ basis.T - (right @ basis.T).T
-            covariance = (
-                context.scale**2 * phase + self.ramps @ noise[frame] @ self.ramps.T
-            )
+            covariance = context.scale**2 * phase
+            if noise is not None:
+                covariance += self.ramps @ noise[frame] @ self.ramps.T
             yield covariance.astype(dtype, copy=False)

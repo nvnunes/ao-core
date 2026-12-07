@@ -81,7 +81,7 @@ class CentroidErrorFourierTable(_PhysicalRecord):
     @classmethod
     def from_samples(
         cls, centroid_errors: u.Quantity, *, fft_side: int, frequency_band: u.Quantity,
-        frequency_spacing: u.Quantity | None = None,
+        frequency_spacing: u.Quantity | None = None, limit_to_grid: bool = False,
     ) -> CentroidErrorFourierTable:
         """Build the Fourier table from paired x/y angular centroid errors.
 
@@ -92,6 +92,8 @@ class CentroidErrorFourierTable(_PhysicalRecord):
         if the requested band does not fit within the sampled frequencies.
         Supply frequency_spacing in inverse angular units for a common fixed
         grid across samples. The empirical histogram is periodic on this grid.
+        With limit_to_grid, retain the available usable band when the
+        requested band exceeds the FFT grid.
         """
         errors = _quantity(centroid_errors, u.mas, "centroid_errors", ndim=2).value
         if errors.shape[1] != 2 or len(errors) < 3:
@@ -111,9 +113,14 @@ class CentroidErrorFourierTable(_PhysicalRecord):
                 raise ValueError("frequency_spacing must be positive.")
             width = 1 / spacing.value
         pixel = width / fft_side
-        radius = int(np.ceil(band.value * width)) + 3
-        if 2 * radius + 1 >= fft_side:
-            raise ValueError("frequency_band exceeds the Fourier grid. Increase fft_side or reduce the band.")
+        covered_band = band.value
+        radius = int(np.ceil(covered_band * width)) + 3
+        max_radius = (fft_side - 2) // 2
+        if radius > max_radius:
+            if not limit_to_grid:
+                raise ValueError("frequency_band exceeds the Fourier grid. Increase fft_side or reduce the band.")
+            radius = max_radius
+            covered_band = (radius - 3) / width
 
         samples = _empirical_otf(centred, pixel, fft_side, oversample=1)
         coefficients = spline_filter(samples, output=np.complex128, mode="grid-wrap")
@@ -122,7 +129,7 @@ class CentroidErrorFourierTable(_PhysicalRecord):
             coefficients=coefficients[np.ix_(indices, indices)],
             covariance=covariance * u.mas**2,
             frequency_spacing=(1 / width) / u.mas,
-            frequency_band=band,
+            frequency_band=covered_band / u.mas,
         )
 
 

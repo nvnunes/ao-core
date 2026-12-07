@@ -163,8 +163,7 @@ class ModalHoCorrection:
         fitxy = fitting.directions.to_value(u.rad)
         fitweights = fitting.weights.value
         lgs = high_order.directions.to_value(u.rad)
-        if lgs.shape != (4, 2):
-            raise ValueError("The retained modal measurement requires four beacons")
+        n_lgs = len(lgs)
         # Heights already refer to the supplied propagation geometry.
         beacon = float(high_order.height.to_value(u.m))
         if beacon <= 0:
@@ -184,7 +183,9 @@ class ModalHoCorrection:
             float(atmosphere.outer_scale.to_value(u.m)),
         )
         h = self.nmodes - 2
-        common_target, covariance = np.zeros((h, 4 * h)), np.zeros((4 * h, 4 * h))
+        measurement_rows = n_lgs * h
+        common_target = np.zeros((h, measurement_rows))
+        covariance = np.zeros((measurement_rows, measurement_rows))
         layers = list(
             zip(
                 atmosphere.layer_heights.to_value(u.m),
@@ -205,13 +206,13 @@ class ModalHoCorrection:
             slice(i * samples, (i + 1) * samples) for i in range(len(layers))
         ]
         if stored_modes:
-            # The four beacons share the same contracted modal amplitudes.
+            # The beacons share the same contracted modal amplitudes.
             # Store the amplitudes and beacon phases once and expand per tile.
             self.lgs_modes = np.empty((h, total), complex)
-            self.lgs_phase = np.empty((4, total), complex)
+            self.lgs_phase = np.empty((n_lgs, total), complex)
         else:
             # The temporal path reuses this full adjoint in every spectrum.
-            self.weighted_measurement = np.empty((4 * h, total), complex)
+            self.weighted_measurement = np.empty((measurement_rows, total), complex)
         self.weights = np.empty(total)
         for selection, (height, fraction, _, _) in zip(
             layer_slices, layers, strict=True
@@ -297,9 +298,9 @@ class ModalHoCorrection:
                     self.delay[selection] = z
                 else:
                     measured = self.weighted_measurement[:, selection]
-                    residual = self.residual[:, selection].reshape(4, h, samples)
+                    residual = self.residual[:, selection].reshape(n_lgs, h, samples)
                     np.subtract(
-                        measured.reshape(4, h, samples), command[None], out=residual
+                        measured.reshape(n_lgs, h, samples), command[None], out=residual
                     )
                     residual *= z
                     np.conjugate(measured, out=measured)
@@ -317,7 +318,7 @@ class ModalHoCorrection:
         return context
 
     def lgs_measurement(self, samples):
-        """Expand the four LGS responses for a tile of the factored grid."""
+        """Expand the LGS responses for a tile of the factored grid."""
         modes = self.lgs_modes[:, samples]
         phase = self.lgs_phase[:, samples]
         return modal_lgs_response(modes, phase)
@@ -325,7 +326,7 @@ class ModalHoCorrection:
     def factored_residual(self, samples, common):
         """Apply the common correction and controller delay to one LGS tile."""
         residual = self.lgs_measurement(samples)
-        residual.reshape(4, self.nmodes - 2, -1)[:] -= common[None]
+        residual.reshape(len(self.lgs_phase), self.nmodes - 2, -1)[:] -= common[None]
         residual *= self.delay[samples]
         return residual
 

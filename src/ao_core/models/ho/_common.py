@@ -24,7 +24,6 @@ from ._components import (
     common_fit_target,
 )
 from ._covariance import _slope_response, sensor_mean_rows
-from ._optics import NATIVE_OPTICAL_SIDE
 from ._responses import GaussianDm, PreparedDm, PreparedWfs, ShackHartmannWfs
 
 _COMA_PROJECTION_TILE = 4096
@@ -287,7 +286,7 @@ def project_common_correction(
         config,
         None,
         wavelength,
-        NATIVE_OPTICAL_SIDE,
+        config.full_optical_grid_size,
         *default_common_components(),
         inversion_floor=inversion_floor,
         estimator_regularization=estimator_regularization,

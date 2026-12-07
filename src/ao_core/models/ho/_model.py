@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from copy import copy
 from dataclasses import dataclass, field, replace
 from functools import cached_property, partial
@@ -20,6 +20,8 @@ from ao_core.stats import PsfMetadata
 if TYPE_CHECKING:
     from torch import Tensor
 
+    from ..uncertainty import UncertaintyMetricPrediction
+
 from ...io.ini import IniSource, resolve_ini_path
 from .._cache_keys import CacheKeys, _ConfigurationKeys
 from .._physical_config import (
@@ -27,10 +29,11 @@ from .._physical_config import (
     _open_fingerprinted_file,
     _read_loop,
     _read_mirrors,
+    _scalar,
 )
 from .._units import _PhysicalRecord, _quantity
 from ..cache import _MISS, RamCache
-from ..config import Configuration, LoopConfig
+from ..config import Configuration, DetectorConfig, LoopConfig
 from ._atmosphere import AtmosphericPhaseModel, science_azimuths
 from ._chromatic import ChromaticPhaseModel
 from ._common import (
@@ -54,7 +57,6 @@ from ._covariance import command_moments, science_command
 from ._metal import MpsPupilOptics, require_mps
 from ._metal_queries import MpsScienceCommandQueries
 from ._optics import (
-    NATIVE_OPTICAL_SIDE,
     InvalidCovarianceOptics,
     OpticalPupil,
     ResidualCovariance,
@@ -101,6 +103,8 @@ class HoPsfConfiguration(Configuration):
         residual_high_order_loop: Gain and command delay for the science DM.
             Delay is measured in frames of the common high-order loop.
         static_opd_sampling: Grid selection for OPD that varies over the illuminated pupil.
+        spot_psf_grid: Optional image sampling for calculated NGS spots.
+            The physical WFS detector sampling is in low_order_detector.
         air_temperature: Air temperature for refractivity. Defaults to 17.5 °C.
         air_pressure: Air pressure for refractivity. Defaults to 75,000 Pa.
         relative_humidity: Relative humidity for refractivity. Defaults to 10%.
@@ -115,6 +119,7 @@ class HoPsfConfiguration(Configuration):
     mirror_geometries: tuple[MirrorGeometry | None, ...] = ()
     residual_high_order_loop: LoopConfig | None = None
     static_opd_sampling: Literal["resampled", "original_map"] | None = None
+    spot_psf_grid: DetectorConfig | None = None
     air_temperature: u.Quantity = field(default_factory=lambda: 290.65 * u.K)
     air_pressure: u.Quantity = field(default_factory=lambda: 75_000 * u.Pa)
     relative_humidity: u.Quantity = field(default_factory=lambda: 10 * u.percent)
@@ -153,6 +158,15 @@ class HoPsfConfiguration(Configuration):
             self.residual_high_order_loop, LoopConfig
         ):
             raise TypeError("residual_high_order_loop must be a LoopConfig")
+
+        grid = self.spot_psf_grid
+        if grid is not None:
+            if not isinstance(grid, DetectorConfig):
+                raise TypeError("spot_psf_grid must be a DetectorConfig")
+            if grid.field_of_view is None or grid.pixel_scale is None:
+                raise ValueError("Set both SpotPSFSize and SpotPSFPixelScale for a spot PSF grid")
+            if grid.field_of_view.value % 2:
+                raise ValueError("SpotPSFSize must be even")
 
         temperature = self.air_temperature
         if isinstance(temperature, u.Quantity):
@@ -272,6 +286,69 @@ def _immutable_psf_cube(images):
         return np.frombuffer(data, dtype=first.dtype).reshape(len(images), *first.shape)
     cube = np.stack(images)
     return np.frombuffer(cube.tobytes(), dtype=cube.dtype).reshape(cube.shape)
+
+
+def _guide_image_pixel_scale(wavelength, pupil, detector):
+    """Sample the guide diffraction pattern and detector on an even pupil FFT."""
+    angular_field = (wavelength / pupil.pitch).to(
+        u.mas, equivalencies=u.dimensionless_angles()
+    )
+    detector_pixels = (angular_field / (detector.pixel_scale * u.pix)).to_value(u.one)
+    # Unit conversion can put an exact integer just above the rounding boundary.
+    detector_samples = 2 * int(np.ceil(np.nextafter(detector_pixels, 0)))
+    samples = max(4 * len(pupil.amplitude), detector_samples)
+    return angular_field / (samples * u.pix)
+
+
+def _guide_image_sampling(config):
+    grid = config.spot_psf_grid
+    if grid is not None:
+        return grid.pixel_scale, int(grid.field_of_view.to_value(u.pix))
+    wavelength = config.low_order_sources.wavelengths[0]
+    pupil = config.pupil
+    detector = config.low_order_detector
+    if detector is None or detector.pixel_scale is None or detector.field_of_view is None:
+        raise ValueError("Automatic spot PSF sampling requires a resolved WFS detector")
+    pixel = _guide_image_pixel_scale(wavelength, pupil, detector)
+    half_field = detector.field_of_view * detector.pixel_scale / 2 + 70 * u.mas
+    side = 2 * (int(np.ceil((half_field / pixel).to_value(u.pix))) + 1)
+    return pixel, side
+
+
+def _guide_configuration(config, positions):
+    sources = config.low_order_sources
+    detector = config.low_order_detector
+    if sources is None or sources.wavelengths is None or len(sources.wavelengths) != 1:
+        raise ValueError("NGS PSF prediction requires one LO wavelength")
+    if detector is None or config.pupil is None:
+        raise ValueError("NGS PSF prediction requires a WFS detector and pupil")
+    guide_pupil = config.pupil._for_guiding()
+    guide_pixel, side = _guide_image_sampling(config)
+    return replace(
+        config,
+        pupil=guide_pupil,
+        science_sources=replace(
+            sources,
+            directions=positions,
+            zenith=None,
+            azimuth=None,
+            magnitudes=None,
+        ),
+        science_detector=replace(
+            detector,
+            pixel_scale=guide_pixel,
+            field_of_view=side * u.pix,
+        ),
+        mirrors=config.mirrors[:1],
+        mirror_geometries=config.mirror_geometries[:1],
+        residual_high_order_loop=None,
+        detector_origin="geometric",
+    )
+
+
+def _render_guide_images(config, positions, guide_model, cache_keys):
+    guide = _guide_configuration(config, positions)
+    return guide_model._predict_guide_images(guide, cache_keys)
 
 
 def _lookup_ngs_ho(config, lookup):
@@ -418,6 +495,10 @@ def decode_ho_psf(ini_source: IniSource, config: Configuration) -> HoPsfConfigur
             options[name] = value * unit
     if parser.has_option("atmosphere", "CiddorCompressibility"):
         options["ciddor_compressibility"] = parser.getboolean("atmosphere", "CiddorCompressibility")
+    spot_size = _scalar(parser, "sensor_LO", "SpotPSFSize", u.pix)
+    spot_scale = _scalar(parser, "sensor_LO", "SpotPSFPixelScale", u.mas / u.pix)
+    if spot_size is not None or spot_scale is not None:
+        options["spot_psf_grid"] = DetectorConfig(field_of_view=spot_size, pixel_scale=spot_scale)
     return HoPsfConfiguration.from_config(
         config,
         inversion_floor=inversion_floor,
@@ -660,8 +741,10 @@ class HoPsfModel:
         self._guide_images = False
 
     @classmethod
-    def _for_guides(cls, model, backend, precision, cache=None):
-        guide_model = cls(model=model, backend=backend, precision=precision, cache=cache)
+    def _for_guides(cls, model, backend, precision, cache=None, *, components=None):
+        guide_model = cls(
+            model=model, backend=backend, precision=precision, cache=cache, components=components,
+        )
         guide_model._guide_images = True
         return guide_model
 
@@ -755,8 +838,8 @@ class HoPsfModel:
         science DM gain and its delay in common-loop frames. Zero residual-loop
         gain disables the science DM correction.
 
-        With atmosphere present, Reduced uses four laser beacons, a common
-        HO loop, a fitting field and the Reduced grid settings. Its optional
+        With atmosphere present, Reduced uses the configured laser beacons,
+        a common HO loop, a fitting field and the Reduced grid settings. Its optional
         science loop uses unit gain and a one-frame delay on the common HO
         clock. It uses the original sampled pupil and static OPD map, with an
         even Fourier period in pupil
@@ -765,6 +848,75 @@ class HoPsfModel:
         Both models share the diffraction-only calculation.
         """
         return self._predict(request)
+
+    def predict_sampling_uncertainty(
+        self, request: HoPsfRequest, prediction: HoPsfPrediction, *, exposures: u.Quantity,
+    ) -> Mapping[str, UncertaintyMetricPrediction]:
+        """Predict sampling uncertainty of the Full, tilt-removed HO images.
+
+        Supply the mean prediction for the same configured field, wavelength,
+        and geometrically centred detector. Exposure durations are a vector
+        of whole HO frames. The returned metric variances have shape
+        (exposure, field) and use the supplied images for their metric means.
+        """
+        if self.model != "full":
+            raise ValueError("HO sampling uncertainty requires model='full'")
+        if not isinstance(request, HoPsfRequest) or not isinstance(prediction, HoPsfPrediction):
+            raise TypeError("Supply a HoPsfRequest and its HoPsfPrediction")
+        config = request.config
+        if config.tilt_removal != "pupil_fit" or config.detector_origin != "geometric":
+            raise ValueError("HO sampling requires geometrically centred, tilt-removed PSFs")
+        side, _, metadata = self._science_layout(config)
+        if (prediction.psfs.shape != (len(config.science_sources.directions), side, side)
+                or not u.allclose(prediction.positions, config.science_sources.directions, atol=1e-8 * u.arcsec)
+                or not u.allclose(prediction.metadata.wavelength, metadata.wavelength, rtol=1e-9)
+                or not u.isclose(prediction.metadata.pixel_scale, metadata.pixel_scale, rtol=1e-9)
+                or not u.isclose(prediction.metadata.tel_diameter, metadata.tel_diameter, rtol=1e-9)):
+            raise ValueError("HO prediction does not match the requested field and detector")
+        exposures = _quantity(exposures, u.s, "exposures", 1)
+        if not len(exposures):
+            raise ValueError("HO sampling requires at least one exposure")
+        from .._joint_sampling import ho_uncertainty
+
+        return ho_uncertainty(config, prediction, exposures, backend=self.backend)
+
+    def predict_ngs(
+        self, config: HoPsfConfiguration, *, positions: u.Quantity,
+    ) -> HoPsfPrediction:
+        """Render incident-normalized NGS spots at the configured guide sampling.
+
+        Positions are Cartesian angular pairs at the LO wavelength. The
+        guide path uses the common pupil OPD and common mirror correction.
+        A supplied cache stores the same guide images and optics used by LO.
+        """
+        if not isinstance(config, HoPsfConfiguration):
+            raise TypeError("config must be a HoPsfConfiguration")
+        positions = _quantity(positions, u.arcsec, "positions", 2)
+        if positions.shape[1] != 2 or not len(positions):
+            raise ValueError("positions must contain at least one angular x/y pair")
+        guide = self._for_guides(
+            self.model, self.backend, self.precision, self._cache, components=self._components,
+        )
+        keys = None
+        if self._cache is not None and self._components is None:
+            keys = CacheKeys(config._cache_keys, self.model, self.precision)
+        images, metadata = _render_guide_images(config, positions, guide, keys)
+        return HoPsfPrediction(
+            positions=positions, psfs=_immutable_psf_cube(images), metadata=metadata, full_flux=1.0,
+        )
+
+
+    def predict_ngs_sampling_uncertainty(
+        self, config: HoPsfConfiguration, prediction: HoPsfPrediction, *, exposures: u.Quantity,
+    ) -> Mapping[str, UncertaintyMetricPrediction]:
+        """Predict Full sampling uncertainty for the tilt-removed guide images.
+
+        Supply the configuration and prediction from `predict_ngs()`. The
+        calculation uses the common mirror and the resolved NGS detector.
+        """
+        guide = _guide_configuration(config, prediction.positions)
+        request = HoPsfRequest(config=guide)
+        return self.predict_sampling_uncertainty(request, prediction, exposures=exposures)
 
     def _predict(
         self, request: HoPsfRequest, *, provider: ScienceHoLookup | None = None, cache_keys=None,
@@ -838,26 +990,30 @@ class HoPsfModel:
             return prepare(config, period, wave, image_side, *args)
 
         if self._guide_images:
+            entry_name = "ngs_optics"
             key = cache_keys.ngs_optics()
             policy = "ram_and_disk"
         else:
             policy = "warmup_only"
             self._validate_science_loop(config)
             if period is None:
+                entry_name = "sampling_optics"
                 key = cache_keys.sampling_optics(wavelength=wave)
             else:
+                entry_name = "science_optics"
                 key = cache_keys.science_optics(wavelength=wave)
 
-        if local is not None and key in local:
-            return local[key]
+        local_key = (entry_name, *key)
+        if local is not None and local_key in local:
+            return local[local_key]
         if cache is None:
             value = prepare(config, period, wave, image_side, *args)
         else:
             value = cache.get_or_compute(
-                key, prepare, config, period, wave, image_side, *args, policy=policy,
+                entry_name, key, prepare, config, period, wave, image_side, *args, policy=policy,
             )
         if local is not None:
-            local[key] = value
+            local[local_key] = value
         return value
 
     def _predict_analytical(self, request, cache_keys):
@@ -885,17 +1041,17 @@ class HoPsfModel:
         """Return incident-normalized images by reference for LO sensing."""
         image_side, period, metadata = self._science_layout(config)
         wave = metadata.wavelength.to_value(u.m)
-        if self._cache is not None:
+        if self._cache is not None and self._components is None:
             entries = self._cached_image_entries(config, period, wave, image_side, cache_keys)
-            return tuple(image for image, _ in entries)
+            return tuple(image for image, _ in entries), metadata
 
         images, full_flux = self._render_images(config, period, wave, image_side, cache_keys)
         if full_flux != 1.0:
             images /= full_flux
         images.setflags(write=False)
         if images.ndim == 2:
-            return (images,) * len(config.science_sources.directions)
-        return tuple(images)
+            return (images,) * len(config.science_sources.directions), metadata
+        return tuple(images), metadata
 
     def _render_images(self, config, period, wavelength, image_side, cache_keys):
         if config.atmosphere is not None and self.model == "reduced":
@@ -923,22 +1079,24 @@ class HoPsfModel:
             else tuple(map(_field_point_key, science.directions.to_value(u.arcsec)))
         )
         if self._guide_images:
+            entry_name = "ngs_ho_psf"
             keys = [cache_keys.ngs_ho_psf(ngs=point) for point in points]
         else:
+            entry_name = "science_ho_psf"
             self._validate_science_loop(config)
             keys = [cache_keys.science_ho_psf(wavelength=wavelength, point=point) for point in points]
 
         if config.atmosphere is None:
             # Diffraction is common to the entire field.
             entry = cache.get_or_compute(
-                keys[0],
+                entry_name, keys[0],
                 lambda *args: self._cache_image(*self._render_images(*args)),
                 config, period, wavelength, image_side, cache_keys,
                 policy=_HO_IMAGE_CACHE_POLICY,
             )
             return (entry,) * len(science.directions)
 
-        entries = [(_HO_IMAGE_CACHE_POLICY, key) for key in keys]
+        entries = [(_HO_IMAGE_CACHE_POLICY, (entry_name, *key)) for key in keys]
         rows = {entry: row for row, entry in enumerate(entries)}
         images = {key: cache._get(key) for key in rows}
         missing = [key for key, image in images.items() if image is _MISS]
@@ -963,7 +1121,7 @@ class HoPsfModel:
             return prepared.render(field, image_side)
 
         image, _ = self._cache.get_or_compute(
-            key,
+            "science_ho_psf", key,
             lambda: self._cache_image(prepared.render(field, image_side), prepared.full_flux),
             policy=_HO_IMAGE_CACHE_POLICY,
         )
@@ -1025,9 +1183,9 @@ class HoPsfModel:
             phase is not None and config.static_opd_sampling == "original_map"
         )
         fft_side = (
-            NATIVE_OPTICAL_SIDE
+            config.full_optical_grid_size
             if original_map
-            else max(NATIVE_OPTICAL_SIDE, image_side)
+            else max(config.full_optical_grid_size, image_side)
         )
         correction = prepare_correction(
             config, period, wavelength, fft_side, components, dtype=dtype

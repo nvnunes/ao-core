@@ -109,8 +109,7 @@ def test_model_precision_selection(monkeypatch):
 
 
 @pytest.fixture
-def corrected_config(config, monkeypatch):
-    monkeypatch.setattr(_model, "NATIVE_OPTICAL_SIDE", 32)
+def corrected_config(config):
     common_dm = DeformableMirrorConfig(
         actuator_count=5,
         pitch=1 * u.m,
@@ -120,6 +119,7 @@ def corrected_config(config, monkeypatch):
     return replace(
         config,
         telescope=TelescopeConfig(diameter=4 * u.m, zenith_angle=20 * u.deg),
+        full_optical_grid_size=32,
         pupil=Pupil(amplitude=np.ones((8, 8)), pitch=0.5 * u.m),
         atmosphere=AtmosphereConfig(
             reference_wavelength=500 * u.nm,
@@ -250,6 +250,17 @@ def test_calculated_ho_cache_renders_only_missing_points(corrected_config, monke
     np.testing.assert_allclose(result.psfs, reference.psfs, rtol=1e-12, atol=1e-12)
     assert result.full_flux == first.full_flux == reference.full_flux
     assert not result.psfs.flags.writeable
+
+    shifted_sources = replace(
+        first_request.config.science_sources,
+        directions=[[10.000002, -5.000002], [1e-14, -0.000002]] * u.arcsec,
+        wavelengths=np.nextafter(first_request.config.science_sources.wavelengths.value, np.inf) * u.m,
+    )
+    shifted_request = HoPsfRequest(config=replace(config, science_sources=shifted_sources))
+    shifted_result = HoPsfModel(cache=cache).predict(shifted_request)
+    np.testing.assert_array_equal(shifted_result.psfs, first.psfs)
+    np.testing.assert_array_equal(shifted_result.positions, shifted_sources.directions)
+    assert len(rendered) == 4
 
     matched_clock = replace(
         next_request.config.residual_high_order_loop, frame_rate=config.high_order_loop.frame_rate,
@@ -417,6 +428,46 @@ def test_lo_geometry_reuses_optics_across_guide_measurement_settings(
     assert not np.array_equal(expected.residual_covariance.command_noise, cold.residual_covariance.command_noise)
 
 
+def test_request_axis_precision_in_cache_keys(corrected_config):
+    keys = CacheKeys(corrected_config._cache_keys, "full", "float64")
+    wavelength = 2.179e-6
+    nearby_wavelength = np.nextafter(wavelength, np.inf)
+    assert keys.science_optics(wavelength=wavelength) == keys.science_optics(wavelength=nearby_wavelength)
+    assert keys.sampling_optics(wavelength=wavelength) == keys.sampling_optics(wavelength=nearby_wavelength)
+    assert keys.uncertainty_pupil(wavelength=wavelength, max_exposure=3.0) == keys.uncertainty_pupil(
+        wavelength=nearby_wavelength, max_exposure=3.0,
+    )
+    assert keys.uncertainty_pupil(wavelength=wavelength, max_exposure=3.0) != keys.uncertainty_pupil(
+        wavelength=wavelength, max_exposure=np.nextafter(3.0, np.inf),
+    )
+
+    point = (12.0, 0.123456)
+    nearby_point = (12.0000024, 0.1234564)
+    assert keys.ngs_ho_psf(ngs=point) == keys.ngs_ho_psf(ngs=nearby_point)
+    assert keys.ngs_ho_psf(ngs=point) != keys.ngs_ho_psf(ngs=(12.000003, 0.123456))
+    assert keys.ngs_ho_psf(ngs=(0.0, 0.0)) == keys.ngs_ho_psf(ngs=(1e-14, -2e-6))
+
+    asterism = ((*point, 400.0), (-2.0, 3.0, 521.0))
+    nearby_asterism = ((*nearby_point, 400.4), asterism[1])
+    settings = {"ngs_sensing_offsets": b"offsets"}
+    guide = keys.guide_solution(asterism=asterism, **settings)
+    assert guide == keys.guide_solution(asterism=nearby_asterism, **settings)
+    assert guide != keys.guide_solution(asterism=asterism[::-1], **settings)
+    assert guide != keys.guide_solution(asterism=((*point, 400.6), asterism[1]), **settings)
+
+    points = (point, (1.0, 2.0))
+    field = keys.field_covariance(asterism=asterism, points=points, **settings)
+    assert field == keys.field_covariance(
+        asterism=nearby_asterism, points=(nearby_point, points[1]), **settings,
+    )
+    assert field != keys.field_covariance(asterism=asterism, points=points[::-1], **settings)
+
+    otf_settings = {"padded_side": 240, "pixel_scale": 11.0}
+    otf = keys.fourier_noise_otf(asterism=((point, 13.27),), **otf_settings)
+    assert otf == keys.fourier_noise_otf(asterism=((nearby_point, 13.274),), **otf_settings)
+    assert otf != keys.fourier_noise_otf(asterism=((point, 13.276),), **otf_settings)
+
+
 def test_cache_configuration_groups(calculated_guide_config):
     from ao_core.models.ho import MirrorGeometry
 
@@ -516,9 +567,9 @@ def test_guide_cache_reuses_interpolated_spots_across_ho_models(
     assert explicit._ngs_sensing_offsets_key == request.settings._ngs_sensing_offsets_key
     get_or_compute = cache.get_or_compute
 
-    def geometry_only(key, *args, **kwargs):
-        assert key[0] == "lo_geometry"
-        return get_or_compute(key, *args, **kwargs)
+    def geometry_only(entry_name, *args, **kwargs):
+        assert entry_name == "lo_geometry"
+        return get_or_compute(entry_name, *args, **kwargs)
 
     with monkeypatch.context() as patches:
         patches.setattr(cache, "get_or_compute", geometry_only)
@@ -730,6 +781,42 @@ def test_batch_renders_shared_guide_position_once(calculated_guide_config, monke
     assert batch[0][0].lo_diagnostics.sensing.photons_per_frame[0] != batch[1][0].lo_diagnostics.sensing.photons_per_frame[1]
 
 
+def test_ngs_prediction_decodes_spot_grid_and_keys_it_separately(tmp_path, config):
+    from ao_core.models import RamCache
+
+    ini = tmp_path / "spot.ini"
+    ini.write_text(
+        "[sensor_LO]\nFieldOfView = 5\nPixelScale = 100\n"
+        "SpotPSFSize = 8\nSpotPSFPixelScale = 20\n"
+    )
+    optics = load_ao_configuration(ini, decode=decode_ho_psf)
+    config = replace(
+        config,
+        low_order_sources=SourceConfig(wavelengths=[700] * u.nm),
+        low_order_detector=optics.low_order_detector,
+        spot_psf_grid=optics.spot_psf_grid,
+    )
+    positions = [[0, 0], [10, 0]] * u.arcsec
+    model = HoPsfModel(cache=RamCache())
+    result = model.predict_ngs(config, positions=positions)
+    np.testing.assert_array_equal(result.positions, positions)
+    assert result.psfs.shape == (2, 8, 8)
+    assert result.metadata.pixel_scale == 20 * u.mas
+    assert result.full_flux == 1
+    assert config.low_order_detector.field_of_view == 5 * u.pix
+
+    wider = replace(config, spot_psf_grid=replace(config.spot_psf_grid, field_of_view=12 * u.pix))
+    other = model.predict_ngs(wider, positions=positions)
+    assert other.psfs.shape == (2, 12, 12)
+    keys = CacheKeys(config._cache_keys, model.model, model.precision)
+    wider_keys = CacheKeys(wider._cache_keys, model.model, model.precision)
+    assert keys.ngs_optics() != wider_keys.ngs_optics()
+    assert keys.ngs_ho_psf(ngs=(0, 0)) != wider_keys.ngs_ho_psf(ngs=(0, 0))
+    assert keys.lo_geometry() == wider_keys.lo_geometry()
+    with pytest.raises(ValueError, match="Set both SpotPSFSize and SpotPSFPixelScale"):
+        replace(config, spot_psf_grid=DetectorConfig(field_of_view=8 * u.pix))
+
+
 def test_guide_psfs_reuse_normalized_cache_pixels(corrected_config, monkeypatch, tmp_path):
     from ao_core.models import DiskCache, DiskCachePath
 
@@ -746,12 +833,12 @@ def test_guide_psfs_reuse_normalized_cache_pixels(corrected_config, monkeypatch,
 
     monkeypatch.setattr(HoPsfModel, "_render_images", render)
     warmup = HoPsfModel._for_guides("full", "cpu", "float64", writer)
-    seeded = warmup._predict_guide_images(config, keys)
+    seeded, _ = warmup._predict_guide_images(config, keys)
     reader = DiskCache(paths=(replace(path, retention="readonly", max_disk_bytes=None),))
     model = HoPsfModel._for_guides("full", "cpu", "float64", reader)
-    loaded = model._predict_guide_images(config, keys)
+    loaded, _ = model._predict_guide_images(config, keys)
     for point, expected, image in zip(points, seeded, loaded, strict=True):
-        entry = ("warmup_only", keys.ngs_ho_psf(ngs=point))
+        entry = ("warmup_only", ("ngs_ho_psf", *keys.ngs_ho_psf(ngs=point)))
         cached_image, full_flux = reader._get(entry)
         assert image is cached_image
         assert full_flux == 1.0
@@ -890,9 +977,9 @@ def test_analytical_field_covariances_reuse_only_warmed_fields(
 
     get_or_compute = cache.get_or_compute
 
-    def without_field_cache(key, *args, **kwargs):
-        assert key[0] != "field_covariance"
-        return get_or_compute(key, *args, **kwargs)
+    def without_field_cache(entry_name, *args, **kwargs):
+        assert entry_name != "field_covariance"
+        return get_or_compute(entry_name, *args, **kwargs)
 
     with monkeypatch.context() as patches:
         patches.setattr(cache, "get_or_compute", without_field_cache)
@@ -927,7 +1014,9 @@ def test_full_psf_batch_reuses_calculated_asterism_and_orders_axes(
 
     monkeypatch.setattr(lo_blur, "_ONE_NGS_NOISE_FRAMES", 4096)
     monkeypatch.setattr(lo_blur, "_CENTROID_FFT_SIDE", 256)
-    lo_settings = LoSensingSettings(noise_model=noise_model)
+    lo_settings = LoSensingSettings(
+        noise_model=noise_model, fourier_frequency_band=4.5 if noise_model == "fourier" else None,
+    )
 
     config = calculated_guide_config
     positions = config.science_sources.directions
@@ -1136,15 +1225,19 @@ def test_calculated_guide_psf_excludes_science_ncpa(calculated_guide_config):
     assert not np.allclose(original.science_ho.psfs, flat.science_ho.psfs)
 
 
-def test_reduced_prediction_with_and_without_directional_correction(corrected_config):
+@pytest.mark.parametrize(
+    "directions", [[[0, 0]], [[-30, 0], [0, -30], [30, 0], [0, 30]]]
+)
+def test_reduced_prediction_with_and_without_directional_correction(
+    corrected_config, directions
+):
     from ao_core.models.uncertainty import SamplingSettings
 
     config = replace(
         corrected_config,
         pupil=Pupil(amplitude=np.ones((24, 24)), pitch=(4 / 24) * u.m),
         high_order_sources=replace(
-            corrected_config.high_order_sources,
-            directions=[[-30, 0], [0, -30], [30, 0], [0, 30]] * u.arcsec,
+            corrected_config.high_order_sources, directions=directions * u.arcsec
         ),
         sampling_uncertainty_model=SamplingSettings(
             zernike_radial_order=5,
@@ -1612,9 +1705,9 @@ def test_corrected_prediction_without_tilt_removal(corrected_config, request, ba
 def test_metal_residual_lags(
     corrected_config, mps_device, monkeypatch, record_property, correction
 ):
-    monkeypatch.setattr(_model, "NATIVE_OPTICAL_SIDE", 64)
     config = replace(
         corrected_config,
+        full_optical_grid_size=64,
         pupil=Pupil(amplitude=np.ones((32, 32)), pitch=0.125 * u.m),
         atmosphere=replace(
             corrected_config.atmosphere,

@@ -18,7 +18,6 @@ from ..optics import (
 from ..pupil import _pupil_tilt_fit
 from ._reconstruction import covariance_kernel
 
-NATIVE_OPTICAL_SIDE = 512
 _PROBE_PAIRS_PER_GROUP = 32
 _FLOAT32_ROUNDOFF_MARGIN = 8 * (np.finfo(np.float32).eps / 2)
 

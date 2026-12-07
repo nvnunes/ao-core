@@ -47,6 +47,16 @@ def atmospheric_lags(spectrum, count, retained):
     return lags.reshape(retained, *spectrum.shape[1:])
 
 
+def whole_frame_counts(exposures, dt):
+    """Resolve positive whole-frame exposure lengths at the supplied cadence."""
+    frames = np.rint(exposures.value / dt).astype(int)
+    if np.any(frames < 1) or not np.allclose(
+        frames * dt, exposures.value, rtol=0, atol=1e-12
+    ):
+        raise ValueError("Sampling requires a positive number of whole native frames")
+    return frames
+
+
 def sampled_lag_indices(frames):
     """Sample native lags densely near zero and always include the window endpoint."""
     last = frames - 1

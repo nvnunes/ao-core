@@ -1,5 +1,6 @@
 """Caller-owned caches for prepared AO model inputs."""
 
+import re
 from collections import OrderedDict
 from collections.abc import Callable, Hashable, Mapping
 from dataclasses import dataclass, fields, is_dataclass
@@ -15,10 +16,11 @@ from typing import Literal
 import numpy as np
 from astropy import units as u
 
-type CacheKey = tuple[str, *tuple[Hashable, ...]]
+type CacheKey = tuple[Hashable, ...]
 CachePolicy = Literal["ram_only", "ram_and_disk", "warmup_only"]
 _DEFAULT_RAM_BYTES = 4_000_000_000
 _MISS = object()
+_ENTRY_NAME = re.compile(r"[a-z0-9_][a-z0-9_-]*")
 
 
 def _cache_key(*inputs) -> bytes:
@@ -148,6 +150,7 @@ class RamCache:
 
     def get_or_compute[T](
         self,
+        entry_name: str,
         key: CacheKey,
         /,
         calc_method: Callable[..., T],
@@ -157,9 +160,10 @@ class RamCache:
     ) -> T:
         """Retrieve a value by its complete key, or compute it on a miss.
 
-        The key starts with the entry name, followed by any hashable inputs
-        needed to identify the value. The calculation receives the remaining
-        positional and keyword arguments.
+        Supply the entry name separately from the tuple of hashable inputs.
+        Names use lowercase letters, digits, underscores and hyphens and
+        start with a letter, digit or underscore. The calculation receives
+        the remaining positional and keyword arguments.
         A disk-backed cache may persist values marked `ram_and_disk`.
         A `warmup` disk path stores new `warmup_only` values directly.
         Disk hits can populate RAM. For `warmup_only`, discard values
@@ -168,11 +172,11 @@ class RamCache:
         """
         if policy not in ("ram_only", "ram_and_disk", "warmup_only"):
             raise ValueError("policy must be 'ram_only', 'ram_and_disk' or 'warmup_only'")
-        if not isinstance(key, tuple) or not key:
-            raise TypeError("key must be a nonempty tuple beginning with an entry name")
-        if not isinstance(key[0], str) or not key[0]:
-            raise ValueError("cache entry name must be a nonempty string")
-        entry = (policy, key)
+        if not isinstance(entry_name, str) or _ENTRY_NAME.fullmatch(entry_name) is None:
+            raise ValueError("Invalid cache entry name")
+        if not isinstance(key, tuple):
+            raise TypeError("cache key inputs must be a tuple")
+        entry = (policy, (entry_name, *key))
         value = self._get(entry)
         if value is _MISS:
             value = calc_method(*args, **kwargs)

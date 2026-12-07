@@ -63,7 +63,8 @@ class LoSensingSettings(_PhysicalRecord):
 
     Displacements are in mas. The optional design prior is in mas² with
     interleaved guide-star x/y coordinates. The multiplier applies when
-    calculating that prior from the guide images.
+    calculating that prior from the guide images. Direct Fourier requires
+    a positive normalized frequency band per axis.
     """
 
     one_ngs_displacements: tuple[float, ...] = (0, 10, 30, 50, 70)
@@ -71,6 +72,7 @@ class LoSensingSettings(_PhysicalRecord):
     reconstructor_noise_variance_multiplier: float = 1.0
     reconstructor_noise_covariance: u.Quantity | None = None
     noise_model: Literal["gaussian", "sampled", "fourier"] | None = None
+    fourier_frequency_band: float | None = None
 
     @cached_property
     def _ngs_sensing_offsets_key(self):
@@ -87,6 +89,11 @@ class LoSensingSettings(_PhysicalRecord):
             raise ValueError(
                 "Analytical LO noise_model must be gaussian, sampled or fourier"
             )
+        band = self.fourier_frequency_band
+        if self.noise_model == "fourier" and band is None:
+            raise ValueError("Direct Fourier requires fourier_frequency_band.")
+        if band is not None and (not np.isfinite(band) or band <= 0):
+            raise ValueError("fourier_frequency_band must be positive and finite.")
         for name in ("one_ngs_displacements", "multi_ngs_displacements"):
             object.__setattr__(self, name, tuple(getattr(self, name)))
         prior = self.reconstructor_noise_covariance
@@ -291,13 +298,16 @@ class LoBlurModel:
         if mode == "gaussian":
             blur = GaussianBlurModel(dtype=self.dtype)
         elif mode == "fourier":
+            band = state.settings.fourier_frequency_band
+            centroid_sd = np.sqrt(state.variances.to_value(u.mas**2))
             tables = tuple(
                 CentroidErrorFourierTable.from_samples(
                     draws * u.mas,
                     fft_side=_CENTROID_FFT_SIDE,
-                    frequency_band=0.025 / u.mas,
+                    frequency_band=(band / sd) / u.mas,
+                    limit_to_grid=True,
                 )
-                for draws in state.sample_noise(frames)
+                for draws, sd in zip(state.sample_noise(frames), centroid_sd, strict=True)
             )
             blur = FourierCentroidErrorBlurModel(dtype=self.dtype, tables=tables)
         else:

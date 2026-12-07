@@ -10,11 +10,11 @@ from astropy import units as u
 from ._cache_keys import CacheKeys
 from ._physical_config import _field_point_key
 from .ho import HoPsfModel
+from .ho._model import _render_guide_images
 from .lo import LoBlurModel, LoBlurRequest
 from .lo._analytical import (
     _LoSamplingInputs,
     _prepare_lo_atmosphere_and_pupil,
-    _render_guide_images,
     prepare_analytical_geometry,
     prepare_residual_coma,
 )
@@ -71,7 +71,7 @@ def _guide_positions(groups):
     return tuple(dict.fromkeys((x, y) for group in groups for x, y, _ in group.key))
 
 
-def _batch_guide_images(lo, config, geometry, groups, cache_keys):
+def _batch_guide_images(lo, config, groups, cache_keys):
     positions = _guide_positions(groups)
     rows = {position: index for index, position in enumerate(positions)}
     images = pixel = None
@@ -81,9 +81,10 @@ def _batch_guide_images(lo, config, geometry, groups, cache_keys):
         if images is None:
             # Warm guide solutions can bypass image preparation entirely.
             guide_model = HoPsfModel._for_guides(lo.model, lo.backend, lo.precision, lo.cache)
-            images, pixel = _render_guide_images(
-                config, geometry, np.asarray(positions), guide_model, cache_keys,
+            images, metadata = _render_guide_images(
+                config, np.asarray(positions) * u.arcsec, guide_model, cache_keys,
             )
+            pixel = metadata.pixel_scale.to_value(u.mas)
         return tuple(images[rows[_field_point_key(point)]] for point in asterism), pixel
 
     return select
@@ -97,7 +98,7 @@ def _prepare_analytical_lo(
         cache_keys = CacheKeys(config._cache_keys, lo.model, lo.precision)
     geometry = prepare_analytical_geometry(config, lo.cache, cache_keys)
     guide_images = (
-        _batch_guide_images(lo, config, geometry, groups, cache_keys)
+        _batch_guide_images(lo, config, groups, cache_keys)
         if ngs_ho is None else None
     )
     prepared = []

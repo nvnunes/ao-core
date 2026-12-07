@@ -5,7 +5,7 @@ from scipy.special import erf, gammaln, ndtr
 
 from ._centroid import _detector_axis
 
-# Internal Gaussian normalization and detector-pixel integration sampling.
+# Sampling of the native reference prescription used by centroid_noise_prior.
 _PRIOR_FIELD_PIXELS = 51
 _PRIOR_SAMPLES_PER_PIXEL = 4
 _PRIOR_FINE_PIXELS = _PRIOR_FIELD_PIXELS * _PRIOR_SAMPLES_PER_PIXEL
@@ -139,14 +139,11 @@ def centered_measurement_noise(
     rather than the fitted sensor response. All NGS inputs have length N.
     ``detector_pixels`` is the number of pixels along each centred square
     detector side, defaulting to five. Supply the same configured field of view
-    as for spot integration and centroid statistics. Odd and even sizes up to
-    51 pixels use the existing 204-sample wide-field Gaussian normalization.
+    as for spot integration and centroid statistics. Integrate the normalized
+    Gaussian over each pixel. The reported spot second moment is the Gaussian
+    variance in pixel².
     """
     axis = _detector_axis(detector_pixels)
-    if detector_pixels > _PRIOR_FIELD_PIXELS:
-        raise ValueError(
-            f"detector_pixels must not exceed the {_PRIOR_FIELD_PIXELS}-pixel prior reference field"
-        )
     photons, ee, fwhm_mas = [
         np.atleast_1d(v).astype(float) for v in (photons, ee, fwhm_mas)
     ]
@@ -167,39 +164,28 @@ def centered_measurement_noise(
     if threshold < 0:
         raise ValueError("Native frame threshold must be nonnegative.")
     mean, variance = _subtract_clip_moments(np.array([0.0]), threshold, read_noise)
-    coordinates = np.arange(_PRIOR_FINE_PIXELS) - (_PRIOR_FINE_PIXELS - 1) / 2
-    moments, noise = [], []
-    x = np.broadcast_to(axis, (detector_pixels, detector_pixels))
-    first = (_PRIOR_FINE_PIXELS - _PRIOR_SAMPLES_PER_PIXEL * detector_pixels) // 2
-    for count, encircled, width in zip(photons, ee, fwhm_mas, strict=True):
-        sigma = width / 2.355 / (pixel_mas / _PRIOR_SAMPLES_PER_PIXEL)
-        profile = np.exp(-(coordinates**2) / (2 * sigma**2))
-        profile /= profile.sum()
-        binned = profile.reshape(_PRIOR_FIELD_PIXELS, _PRIOR_SAMPLES_PER_PIXEL).sum(
-            axis=1
-        )
-        field_axis = np.arange(_PRIOR_FIELD_PIXELS) - _PRIOR_FIELD_PIXELS // 2
-        moments.append(np.sum(binned * field_axis**2))
-        # Selecting fine samples before binning centres even windows correctly.
-        window = (
-            profile[first : first + _PRIOR_SAMPLES_PER_PIXEL * detector_pixels]
-            .reshape(detector_pixels, _PRIOR_SAMPLES_PER_PIXEL)
-            .sum(axis=1)
-        )
-        frame = np.outer(window, window) * count * encircled
+    signal = photons * ee
+    sigmas = fwhm_mas / (2.355 * pixel_mas)
+    distance = np.abs(axis)
+    # Evaluate both sides in the lower tail to resolve small pixel fractions.
+    inner = 0.5 - distance
+    outer = -0.5 - distance
+    noise = []
+    for count, sigma in zip(signal, sigmas, strict=True):
+        window = ndtr(inner / sigma) - ndtr(outer / sigma)
+        frame = np.outer(window, window) * count
         measured, pixel_variance = _subtract_clip_moments(frame, threshold, read_noise)
         mass = measured.sum()
         if mass <= 0:
             raise ValueError("No light remains after native frame thresholding.")
-        centroid = (measured * x).sum() / mass
+        centroid = (measured * axis).sum() / mass
         noise.append(
-            angular_scale_mas**2 * (((x - centroid) / mass) ** 2 * pixel_variance).sum()
+            angular_scale_mas**2 * (((axis - centroid) / mass) ** 2 * pixel_variance).sum()
         )
-    signal = photons * ee
     details = {
         "photons": photons,
         "signal": signal,
-        "spotSecondMomentPixel2": np.asarray(moments),
+        "spotSecondMomentPixel2": sigmas**2,
         "angularScaleMasPerPixel": angular_scale_mas,
         "zeroLightMean": float(mean[0]),
         "zeroLightVariance": float(variance[0]),

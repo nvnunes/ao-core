@@ -20,7 +20,7 @@ class FieldCovariance(ModalHoCorrection):
     An optional tilt_noise_prior specifies reconstruction-design covariance in
     reference-wavelength modal phase radians squared. Runtime detector noise is
     propagated separately; omitting the prior preserves the noise-free model.
-    Supply exactly four laser guide-star directions and a finite positive
+    Supply the laser guide-star directions and their common finite positive
     beacon height projected for the observing geometry. Direction queries
     use radians. Spectra use the modal basis in radians squared at the
     requested wavelength. With common_only, the residual includes only

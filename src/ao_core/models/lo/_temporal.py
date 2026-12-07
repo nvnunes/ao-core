@@ -5,7 +5,6 @@ from scipy.interpolate import RegularGridInterpolator
 
 from ..control import scalar_integrator_transfer
 from ..pupil import ARCSEC
-from ._covariance import _COMA_GRID_WIDTH
 
 
 class _LoResponse:
@@ -17,10 +16,10 @@ class _LoResponse:
         coma = state.coma
         self.nodes = np.column_stack((np.ravel(kx), np.ravel(ky)))
         self.index = np.rint(
-            np.column_stack((coma.kx, coma.ky)) * _COMA_GRID_WIDTH
+            np.column_stack((coma.kx, coma.ky)) * coma.grid_width
         ).astype(int)
         self.edge = edge = abs(self.index).max() + 2
-        self.axis = np.arange(-edge, edge + 1) / _COMA_GRID_WIDTH
+        self.axis = np.arange(-edge, edge + 1) / coma.grid_width
         self.tilt, self.coma = np.split(
             self._interpolate(np.vstack((coma.tilt, coma.coma))), [2]
         )

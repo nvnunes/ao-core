@@ -10,7 +10,7 @@ from ._atmosphere import AtmosphericPhaseModel, science_azimuths
 from ._chromatic import ChromaticPhaseModel
 from ._common import prepare_correction
 from ._model import HoPsfModel
-from ._optics import NATIVE_OPTICAL_SIDE, OpticalPupil
+from ._optics import OpticalPupil
 from ._responses import tangent_directions
 from ._two_stage import TwoStageCovariance
 
@@ -25,7 +25,7 @@ def input_band_budget(config):
     wavelength = config.science_sources.wavelengths[0].to_value(u.m)
     angular_step = (config.science_detector.pixel_scale * u.pix).to_value(u.rad)
     period = wavelength / angular_step
-    side = NATIVE_OPTICAL_SIDE
+    side = config.full_optical_grid_size
     components = HoPsfModel()._correction_components(config)
     correction = prepare_correction(
         config, period, wavelength, side, components, include_inactive_science=True

@@ -8,7 +8,7 @@ from astropy import units as u
 from .._physical_config import _asterism_key, _field_point_key
 from ..atmosphere import project_atmosphere
 from ..control import FixedGainIntegrator, TipTiltControl
-from ..ho._model import _lookup_ngs_ho
+from ..ho._model import _lookup_ngs_ho, _render_guide_images
 from ._blur import LoBlurModel, LoSensingDiagnostics, LoSensingSettings
 from ._covariance import AtmosphericTiltCovarianceModel, ResidualComaCovarianceModel
 from ._optics import _prepare_optical_calibration, prepare_pupil_modes
@@ -96,7 +96,8 @@ def prepare_residual_coma(config, controller, optical_geometry, cache, key):
     if cache is None:
         return _prepare_residual_coma(config, controller, optical_geometry)
     return cache.get_or_compute(
-        key, _prepare_residual_coma, config, controller, optical_geometry, policy="ram_and_disk",
+        "residual_coma", key, _prepare_residual_coma, config, controller, optical_geometry,
+        policy="ram_and_disk",
     )
 
 
@@ -149,7 +150,7 @@ class _AnalyticalLoGeometry:
             AtmosphericTiltCovarianceModel(
                 atmosphere,
                 self.controller,
-                AtmosphericTiltCovarianceModel.prepare_response(pupil),
+                AtmosphericTiltCovarianceModel.prepare_response(pupil, fft_size=config.tilt_fft_size),
             ),
             _residual_coma_model(config, self.controller, atmosphere, pupil),
         )
@@ -177,7 +178,7 @@ def prepare_analytical_geometry(config, cache, cache_keys):
     if cache is None:
         return _prepare_analytical_geometry(config, prepare_sensing_kernels=False)
     return cache.get_or_compute(
-        cache_keys.lo_geometry(), _prepare_analytical_geometry, config,
+        "lo_geometry", cache_keys.lo_geometry(), _prepare_analytical_geometry, config,
         prepare_sensing_kernels=True, policy="ram_and_disk",
     )
 
@@ -193,57 +194,9 @@ class _LoSamplingInputs:
     coma_responses: np.ndarray
 
 
-def _guide_image_pixel_scale(wavelength, pupil, detector):
-    """Sample the guide diffraction pattern and detector on an even pupil FFT."""
-    angular_field = (wavelength / pupil.pitch).to(
-        u.mas, equivalencies=u.dimensionless_angles()
-    )
-    detector_pixels = (angular_field / (detector.pixel_scale * u.pix)).to_value(u.one)
-    # Unit conversion can put an exact integer just above the rounding boundary.
-    detector_samples = 2 * int(np.ceil(np.nextafter(detector_pixels, 0)))
-    samples = max(4 * len(pupil.amplitude), detector_samples)
-    return angular_field / (samples * u.pix)
-
-def _guide_image_sampling(wavelength, pupil, detector):
-    pixel = _guide_image_pixel_scale(wavelength, pupil, detector)
-    half_field = detector.field_of_view * detector.pixel_scale / 2 + 70 * u.mas
-    side = 2 * (int(np.ceil((half_field / pixel).to_value(u.pix))) + 1)
-    return pixel, side
-
-
-def _render_guide_images(config, geometry, positions, guide_model, cache_keys):
-    sources = config.low_order_sources
-    detector = config.low_order_detector
-    wave = geometry.guide_wavelength
-    guide_pupil = config.pupil._for_guiding()
-    guide_pixel, side = _guide_image_sampling(wave, guide_pupil, detector)
-    guide = replace(
-        config,
-        pupil=guide_pupil,
-        science_sources=replace(
-            sources,
-            directions=positions * u.arcsec,
-            zenith=None,
-            azimuth=None,
-            magnitudes=None,
-        ),
-        science_detector=replace(
-            detector,
-            pixel_scale=guide_pixel,
-            field_of_view=side * u.pix,
-        ),
-        mirrors=config.mirrors[:1],
-        mirror_geometries=config.mirror_geometries[:1],
-        residual_high_order_loop=None,
-        detector_origin="geometric",
-    )
-    images = guide_model._predict_guide_images(guide, cache_keys)
-    return images, guide_pixel.to_value(u.mas / u.pix)
-
-
 def _solve_guides(
     config, model, backend, precision, geometry, sensing, settings, diagnostics, guide_images,
-    cache_keys, ngs_ho,
+    cache, cache_keys, ngs_ho,
 ):
     from ..ho import HoPsfModel
 
@@ -256,8 +209,9 @@ def _solve_guides(
         images, pixels = _lookup_ngs_ho(config, ngs_ho)
     else:
         if guide_images is None:
-            guide_model = HoPsfModel._for_guides(model, backend, precision)
-            images, pixel = _render_guide_images(config, geometry, positions, guide_model, cache_keys)
+            guide_model = HoPsfModel._for_guides(model, backend, precision, cache)
+            images, metadata = _render_guide_images(config, positions * u.arcsec, guide_model, cache_keys)
+            pixel = metadata.pixel_scale.to_value(u.mas)
         else:
             images, pixel = guide_images(positions)
         pixels = np.full(len(images), pixel)
@@ -347,7 +301,7 @@ class _PreparedAnalyticalLo:
 
         args = (
             config, model, backend, precision, geometry, sensing, settings, diagnostics,
-            guide_images, cache_keys, ngs_ho,
+            guide_images, cache, cache_keys, ngs_ho,
         )
         if self._cache is None:
             solution = _solve_guides(*args)
@@ -358,7 +312,9 @@ class _PreparedAnalyticalLo:
                 asterism=self._asterism_key,
                 ngs_sensing_offsets=settings._ngs_sensing_offsets_key,
             )
-            solution = self._cache.get_or_compute(key, _solve_guides, *args, policy="warmup_only")
+            solution = self._cache.get_or_compute(
+                "guide_solution", key, _solve_guides, *args, policy="warmup_only",
+            )
         self.geometry = geometry
         self.settings = settings
         self.covariances = geometry.covariances
@@ -382,7 +338,8 @@ class _PreparedAnalyticalLo:
             points=points_key,
         )
         return self._cache.get_or_compute(
-            key, self._evaluate_field_covariances, blur, science, error_breakdown=False,
+            "field_covariance", key, self._evaluate_field_covariances, blur, science,
+            error_breakdown=False,
             policy="warmup_only",
         )
 

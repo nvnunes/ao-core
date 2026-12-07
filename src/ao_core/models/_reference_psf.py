@@ -10,7 +10,7 @@ from ._image_response import ContourOutsideCrop, contour_fwhm, refinement_matrix
 from ._units import _quantity
 from .pupil import ARCSEC
 
-CONTOUR_REFINEMENT = 16
+CONTOUR_REFINEMENT = 4
 
 
 @dataclass(frozen=True, kw_only=True, eq=False)

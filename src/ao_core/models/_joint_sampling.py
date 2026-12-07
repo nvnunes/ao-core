@@ -7,9 +7,10 @@ from typing import Literal
 import numpy as np
 from astropy import units as u
 
-from ._exposure import atmospheric_lags, sampled_lag_indices
+from ._exposure import atmospheric_lags, sampled_lag_indices, whole_frame_counts
 from ._full_psf import FullPsfUncertainty
 from ._metric_covariance import pupil_metric_lags
+from ._pupil_sampling import PupilSampling
 from ._reference_psf import MeanPsf, mean_psf_metrics, mean_psf_tilt_hessian
 from ._units import _quantity
 from .control import integrator_noise_lags, reconstructed_noise_covariance
@@ -73,7 +74,8 @@ class SamplingUncertaintyModel:
                 noise_lags=noise_lags,
             )
         return full_uncertainty(
-            request,
+            request.config,
+            request.exposures,
             psfs,
             positions=positions,
             pixel_scale=metadata.pixel_scale,
@@ -315,10 +317,10 @@ def reduced_uncertainty(
         )
         means.append(mean)
         variances.append(_window_variances(lag_curve, frame_counts))
-    return _result(request, means, variances)
+    return _result(request.exposures, means, variances)
 
 
-def _result(request, means, variances):
+def _result(durations, means, variances):
     means, variances = np.asarray(means), np.asarray(variances).transpose(1, 0, 2)
     if not np.isfinite(variances).all() or np.any(variances < 0):
         raise ValueError("Invalid modeled sampling covariance")
@@ -330,7 +332,7 @@ def _result(request, means, variances):
             _quantity(mean * unit, unit, "mean", 1),
             _quantity(variance * unit**2, unit**2, "variance", 2),
             _quantity(
-                np.sqrt(variance * request.exposures.value[:, None]) / mean * u.s**0.5,
+                np.sqrt(variance * durations.value[:, None]) / mean * u.s**0.5,
                 u.s**0.5,
                 "coefficient",
                 2,
@@ -340,7 +342,8 @@ def _result(request, means, variances):
 
 
 def full_uncertainty(
-    request,
+    config,
+    durations,
     psfs,
     *,
     positions,
@@ -361,20 +364,19 @@ def full_uncertainty(
     indices = np.unique(
         np.concatenate([sampled_lag_indices(count) for count in frame_counts])
     )
-    wave = request.config.science_sources.wavelengths[0].to_value(u.m)
+    wave = config.science_sources.wavelengths[0].to_value(u.m)
     optics, context = prepared.optics, prepared.correction
     positions = positions.to_value(u.arcsec)
     means, variances = [], []
     for i, (image, position) in enumerate(zip(psfs, positions, strict=True)):
-        target = noiseless[i].to_value(u.mas**2)
-        angular = _lo_response(context, lo_response, position)
+        residual_tilt = None
+        if lo_response is not None:
+            target = noiseless[i].to_value(u.mas**2)
+            angular = _lo_response(context, lo_response, position)
+            residual_tilt = _match_tilt(angular, context.weights, target)
         lags = prepared.lags(
-            position,
-            _match_tilt(angular, context.weights, target),
-            indices,
-            noise,
-            dtype,
-            field=fields[i],
+            position, residual_tilt, indices, noise, dtype,
+            field=fields[i] if fields is not None else None,
         )
         zero = next(lags)
         diagonal = zero.diagonal()
@@ -396,4 +398,31 @@ def full_uncertainty(
         )
         means.append(mean)
         variances.append(_window_variances(values, frame_counts, indices))
-    return _result(request, means, variances)
+    return _result(durations, means, variances)
+
+
+def ho_uncertainty(config, prediction, exposures, *, backend):
+    """Propagate tilt-removed phase covariance through the supplied HO PSFs."""
+    if config.high_order_loop is None or config.high_order_loop.frame_interval is None:
+        raise ValueError("HO sampling requires a resolved HO frame time")
+    dt = config.high_order_loop.frame_interval.to_value(u.s)
+    frames = whole_frame_counts(exposures, dt)
+    wave = config.science_sources.wavelengths[0].to_value(u.m)
+    prepared = PupilSampling(config, wave, float(exposures.value.max()), dt, int(frames.max()))
+    return full_uncertainty(
+        config,
+        exposures,
+        prediction.psfs,
+        positions=prediction.positions,
+        pixel_scale=prediction.metadata.pixel_scale,
+        full_flux=prediction.full_flux,
+        lo_response=None,
+        noiseless=None,
+        # Keep the pupil weights and the exponential in the CPU quadrature in float64.
+        dtype=np.dtype(np.float64),
+        exposures=(frames, dt),
+        backend=backend,
+        prepared=prepared,
+        fields=None,
+        noise_lags=None,
+    ).metrics

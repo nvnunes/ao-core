@@ -18,7 +18,7 @@ def _calculate(label, count):
 
 
 def _prepare(cache, label, count=500, *, policy="ram_and_disk", calc=_calculate):
-    return cache.get_or_compute(("array", label, count), calc, label, count, policy=policy)
+    return cache.get_or_compute("array", (label, count), calc, label, count, policy=policy)
 
 
 def _writing_worker(directory, limit, writing, proceed, outcome):
@@ -58,11 +58,23 @@ def test_disk_spill_is_visible_to_a_new_cache_and_promoted(tmp_path):
     result = _prepare(first, 1)
     assert first.size_bytes == 0
     assert first.disk_size_bytes > 0
+    entry, = tmp_path.rglob("*.prepared")
+    assert entry.parent.name == "array"
     second = DiskCache(path=tmp_path, max_disk_bytes=20_000)
     loaded = _prepare(second, 1, calc=_must_reload)
     np.testing.assert_array_equal(loaded, result)
     assert second.size_bytes > 0
     assert _prepare(second, 1, calc=_must_reload) is loaded
+
+
+@pytest.mark.parametrize("name", ["../outside", "a/b", ".", "Array"])
+def test_cache_entry_names_are_safe_directory_names(tmp_path, name):
+    cache = DiskCache(tmp_path, max_disk_bytes=20_000, max_bytes=0)
+    with pytest.raises(ValueError, match="Invalid cache entry name"):
+        cache.get_or_compute(name, (), _calculate, 1, 500, policy="ram_and_disk")
+    with pytest.raises(ValueError, match="Invalid cache entry name"):
+        cache.clear_disk_cache(entry_names=(name,))
+    assert not tuple(tmp_path.rglob("*.prepared"))
 
 
 def test_reopening_same_directory_can_change_the_disk_budget(tmp_path):
@@ -198,6 +210,58 @@ def test_disk_clear_preserves_a_directory_with_unrelated_files(tmp_path):
     np.testing.assert_array_equal(_prepare(cache, 1, calc=_must_reload), expected)
 
 
+def test_clear_named_disk_entries_across_revisions(tmp_path, monkeypatch):
+    path = DiskCachePath(path=tmp_path, retention="warmup", max_disk_bytes=20_000)
+    original = DiskCache(paths=(path,), max_bytes=0)
+    policy = "warmup_only"
+    optics = ("science_optics", 1)
+    science_psf = ("science_ho_psf", 1)
+    ngs_psf = ("ngs_ho_psf", 1)
+    for key in (optics, science_psf, ngs_psf):
+        original.get_or_compute(key[0], key[1:], lambda: 42, policy=policy)
+    old_optics = original._write_directory._path((policy, optics))
+    old_science_psf = original._write_directory._path((policy, science_psf))
+    old_ngs_psf = original._write_directory._path((policy, ngs_psf))
+
+    monkeypatch.setattr(_revisions, "HO_REVISION", _revisions.HO_REVISION + 1)
+    current = DiskCache(paths=(path,), max_bytes=0)
+    for key in (optics, science_psf, ngs_psf):
+        current.get_or_compute(key[0], key[1:], lambda: 42, policy=policy)
+    with pytest.raises(ValueError, match="Invalid cache entry name"):
+        current.clear_disk_cache(entry_names=("science_optics", ""))
+    current.clear_disk_cache(entry_names=())
+    assert current.get_or_compute(optics[0], optics[1:], _must_reload, policy=policy) == 42
+
+    current.clear_disk_cache(entry_names=("science_optics", "science_ho_psf"))
+    assert not old_optics.exists()
+    assert not old_science_psf.exists()
+    assert old_ngs_psf.is_file()
+
+    reader = DiskCache(paths=(replace(path, retention="readonly"),), max_bytes=0)
+    assert reader.get_or_compute(ngs_psf[0], ngs_psf[1:], _must_reload, policy=policy) == 42
+    for key in (optics, science_psf):
+        assert current.get_or_compute(key[0], key[1:], lambda: 43, policy=policy) == 43
+        assert reader.get_or_compute(key[0], key[1:], _must_reload, policy=policy) == 43
+
+
+def test_clear_named_disk_entries_leaves_unnamed_legacy_files(tmp_path):
+    cache = DiskCache(tmp_path, max_disk_bytes=20_000, max_bytes=0)
+    expected = _prepare(cache, 1)
+    entry = cache._write_directory._path(("ram_and_disk", ("array", 1, 500)))
+    old_layout = entry.parent.parent / entry.name
+    entry.rename(old_layout)
+
+    assert cache.disk_size_bytes == old_layout.stat().st_size
+    cache.clear_disk_cache(entry_names="array")
+    assert old_layout.is_file()
+    np.testing.assert_array_equal(_prepare(cache, 1), expected)
+    assert entry.is_file()
+    cache.clear_disk_cache(entry_names="array")
+    assert not entry.exists()
+    cache.clear_disk_cache()
+    assert not tmp_path.exists()
+
+
 def test_processes_share_reads_and_the_pending_write_cap(tmp_path):
     limit = 9000
     writer = DiskCache(tmp_path, max_disk_bytes=limit, max_bytes=0)
@@ -242,17 +306,17 @@ def test_cleanup_uses_serialized_size_for_shared_array_views(tmp_path):
     value = tuple(base[i : i + 500] for i in range(10))
     limit = len(pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL)) + 64
     cache = DiskCache(tmp_path, max_disk_bytes=limit, max_bytes=0)
-    cache.get_or_compute(("old",), lambda: base, policy="ram_and_disk")
+    cache.get_or_compute("old", (), lambda: base, policy="ram_and_disk")
     assert cache.disk_size_bytes > 64
 
-    cache.get_or_compute(("views",), lambda: value, policy="ram_and_disk")
+    cache.get_or_compute("views", (), lambda: value, policy="ram_and_disk")
     assert cache._write_directory._cleaner is not None
     cache._write_directory._cleaner.join(timeout=10)
     assert cache.disk_size_bytes == 0
     assert not list(tmp_path.glob(".ao-core-pending-*"))
-    cache.get_or_compute(("views",), lambda: value, policy="ram_and_disk")
+    cache.get_or_compute("views", (), lambda: value, policy="ram_and_disk")
     assert 0 < cache.disk_size_bytes <= limit
-    loaded = cache.get_or_compute(("views",), _must_reload, policy="ram_and_disk")
+    loaded = cache.get_or_compute("views", (), _must_reload, policy="ram_and_disk")
     for view, expected in zip(loaded, value, strict=True):
         np.testing.assert_array_equal(view, expected)
 
@@ -260,7 +324,7 @@ def test_cleanup_uses_serialized_size_for_shared_array_views(tmp_path):
 def test_disk_budget_can_fit_an_entry_smaller_than_its_ram_charge(tmp_path):
     limit = len(pickle.dumps(42, protocol=pickle.HIGHEST_PROTOCOL))
     cache = DiskCache(tmp_path, max_disk_bytes=limit, max_bytes=0)
-    assert cache.get_or_compute(("small",), lambda: 42, policy="ram_and_disk") == 42
+    assert cache.get_or_compute("small", (), lambda: 42, policy="ram_and_disk") == 42
     assert cache.disk_size_bytes == limit
 
 
@@ -296,7 +360,7 @@ def test_persistent_hits_and_working_eviction_use_separate_paths(tmp_path):
     assert worker.disk_size_bytes == 0
     worker.clear_disk_cache()
     assert not working.path.exists()
-    assert len(list(persistent.path.glob("*.prepared"))) == 1
+    assert len(list(persistent.path.rglob("*.prepared"))) == 1
     reader = DiskCache(**options, max_bytes=0)
     _prepare(reader, 1, calc=_must_reload)
     assert reader.disk_size_bytes == 0
@@ -314,10 +378,10 @@ def test_warmup_only_promotes_disk_hits_and_discards_misses_and_evictions(tmp_pa
     expected = _prepare(seed, 1, policy=selected)
     normal = _prepare(seed, 1)  # Policy is part of the disk key.
     assert seed.size_bytes == 0
-    assert len(list(warmup.path.glob("*.prepared"))) == 2
+    assert len(list(warmup.path.rglob("*.prepared"))) == 2
     _prepare(seed, 2, policy="ram_only")
     assert seed.size_bytes > 0
-    assert len(list(warmup.path.glob("*.prepared"))) == 2
+    assert len(list(warmup.path.rglob("*.prepared"))) == 2
 
     readonly = replace(warmup, retention="readonly", max_disk_bytes=None)
     runtime = DiskCache(paths=(readonly, working), max_bytes=7_000)
@@ -342,7 +406,7 @@ def test_warmup_only_promotes_disk_hits_and_discards_misses_and_evictions(tmp_pa
     assert reloaded is not loaded
     np.testing.assert_array_equal(reloaded, expected)
     assert runtime.disk_size_bytes == 0
-    assert len(list(warmup.path.glob("*.prepared"))) == 2
+    assert len(list(warmup.path.rglob("*.prepared"))) == 2
 
     np.testing.assert_array_equal(_prepare(runtime, 1, calc=_must_reload), normal)
     disk_only_runtime = DiskCache(paths=(readonly, working), max_bytes=0)
@@ -362,12 +426,12 @@ def test_warmup_path_keeps_entries_when_reopened_with_less_space(tmp_path):
     persistent = DiskCachePath(path=tmp_path / "persistent", max_disk_bytes=9000, retention="warmup")
     cache = DiskCache(paths=(persistent,), max_bytes=0)
     _prepare(cache, 1)
-    retain = next(persistent.path.glob("*.prepared"))
+    retain = next(persistent.path.rglob("*.prepared"))
 
     smaller = DiskCachePath(path=persistent.path, max_disk_bytes=1, retention="warmup")
     reader = DiskCache(paths=(smaller,), max_bytes=0)
     np.testing.assert_array_equal(_prepare(reader, 2), _calculate(2, 500))
-    assert list(persistent.path.glob("*.prepared")) == [retain]
+    assert list(persistent.path.rglob("*.prepared")) == [retain]
     _prepare(reader, 1, calc=_must_reload)
     reader.clear_disk_cache(path=persistent.path)
     assert not persistent.path.exists()
@@ -379,7 +443,7 @@ def test_readonly_cache_leaves_disk_state_untouched(tmp_path):
     original = DiskCachePath(path=location, max_disk_bytes=20_000, retention="warmup")
     seed = DiskCache(paths=(original,), max_bytes=0)
     expected = _prepare(seed, 1)
-    [entry] = location.glob("*.prepared")
+    [entry] = location.rglob("*.prepared")
     os.utime(entry, (1, 1))
     lock = location / ".ao-core-lock"
     lock.unlink()
@@ -398,11 +462,14 @@ def test_readonly_cache_leaves_disk_state_untouched(tmp_path):
             reader.clear_disk_cache()
         with pytest.raises(ValueError, match="Cannot clear a readonly"):
             reader.clear_disk_cache(path=location)
+        with pytest.raises(ValueError, match="Cannot clear a readonly"):
+            reader.clear_disk_cache(path=location, entry_names="array")
     finally:
         location.chmod(0o700)
 
     assert entry.stat().st_mtime_ns == 1_000_000_000
-    assert set(location.iterdir()) == {entry, pending}
+    assert set(location.iterdir()) == {entry.parent.parent, pending}
+    assert set(entry.parent.iterdir()) == {entry}
 
 
 def test_disk_cache_rejects_multiple_writable_paths_before_opening_them(tmp_path):
@@ -438,8 +505,8 @@ def test_model_revision_invalidates_only_dependent_disk_directories(
     policy = "warmup_only"
     for entries in groups.values():
         for name in entries:
-            seed.get_or_compute((name,), lambda: "warmed", policy=policy)
-            assert baseline.get_or_compute((name,), _must_reload, policy=policy) == "warmed"
+            seed.get_or_compute(name, (), lambda: "warmed", policy=policy)
+            assert baseline.get_or_compute(name, (), _must_reload, policy=policy) == "warmed"
 
     monkeypatch.setattr(_revisions, revision, getattr(_revisions, revision) + 1)
     revised = DiskCache(paths=(readonly,), max_bytes=0)
@@ -448,12 +515,12 @@ def test_model_revision_invalidates_only_dependent_disk_directories(
             key = (policy, (name,))
             old = baseline._directories[warmup.path]._path(key)
             new = revised._directories[warmup.path]._path(key)
-            assert old.parent.parent.name == new.parent.parent.name == group
+            assert old.parents[2].name == new.parents[2].name == group
             assert old.name == new.name
             miss = group in invalidated_groups
             assert (old.parent != new.parent) == miss
             expected = "calculated" if miss else "warmed"
-            assert revised.get_or_compute((name,), lambda: "calculated", policy=policy) == expected
+            assert revised.get_or_compute(name, (), lambda: "calculated", policy=policy) == expected
             assert old.is_file()
             assert new.is_file() == (not miss)
 
@@ -462,13 +529,13 @@ def test_model_revisions_share_one_disk_budget_and_cleanup(tmp_path, monkeypatch
     charge = len(pickle.dumps(42, protocol=pickle.HIGHEST_PROTOCOL))
     cache = DiskCache(tmp_path, max_disk_bytes=4 * charge, max_bytes=0)
     for name in ("science_optics", "field_covariance", "fourier_noise_otf"):
-        cache.get_or_compute((name,), lambda: 42, policy="ram_and_disk")
+        cache.get_or_compute(name, (), lambda: 42, policy="ram_and_disk")
     old = cache._write_directory._path(("ram_and_disk", ("science_optics",)))
     os.utime(old, (1, 1))
 
     monkeypatch.setattr(_revisions, "HO_REVISION", _revisions.HO_REVISION + 1)
     newer = DiskCache(tmp_path, max_disk_bytes=4 * charge, max_bytes=0)
-    newer.get_or_compute(("science_optics",), lambda: 42, policy="ram_and_disk")
+    newer.get_or_compute("science_optics", (), lambda: 42, policy="ram_and_disk")
     assert newer.disk_size_bytes == 4 * charge
     limited = DiskCache(tmp_path, max_disk_bytes=3 * charge, max_bytes=0)
     assert limited.disk_size_bytes == 3 * charge

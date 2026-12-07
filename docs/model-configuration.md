@@ -78,6 +78,11 @@ determine the inputs and defaults required by their model.
   `Pupil.science_ncpa`. Set `Pupil.static_opd` when constructing a pupil
   with common-path aberration. Science optics use both maps. Calculated
   guide-star optics use the common-path map.
+- `[sensor_LO]` `SpotPSFSize` and `SpotPSFPixelScale` specify the fine image
+  used to calculate NGS spots. Set both to specify an even side length in
+  pixels and a pixel scale in mas per pixel. The HO decoder stores the pair
+  as `HoPsfConfiguration.spot_psf_grid`. The WFS integrates this fine image
+  using its physical detector grid from `FieldOfView` and `PixelScale`.
 - `[sensor_science] PixelScale` and `FieldOfView` give the science sampling
   in mas per pixel and the image side length in pixels.
 - `[DM]` supplies `NumberActuators`, `DmPitchs`, `DmHeights`, `InfModel`,
@@ -104,6 +109,25 @@ determine the inputs and defaults required by their model.
   `fft` (the default) or `geometric`. Optional `[atmosphere]` refractivity
   inputs are `AirTemperature` in K, `AirPressure` in Pa, `RelativeHumidity`
   in percent, and the Boolean `CiddorCompressibility`.
+
+## Optical and Covariance Grids
+
+Set the internal Full HO and analytical LO grid settings in `[ao_core]`.
+The same values are available on the Python `Configuration`.
+
+| INI setting | Python field | Default | Meaning |
+| --- | --- | ---: | --- |
+| `FullOpticalGridSize` | `full_optical_grid_size` | 512 | Base FFT side for Full HO optics and the shared common-mirror projection. |
+| `ComaGridWidth` | `coma_grid_width` | 128 m | Spatial extent of the coma covariance FFT. |
+| `ComaGridPitch` | `coma_grid_pitch` | 0.125 m | Spatial sampling of that FFT. |
+| `ComaFrequencyCutoff` | `coma_frequency_cutoff` | 1.6 cycles/m | Upper spatial-frequency limit for the coma covariance. |
+| `TiltFFTSize` | `tilt_fft_size` | 4096 | Zero-padded FFT side for the pupil tilt response. |
+
+The FFT sides are even. Coma grid width divided by pitch gives the side
+length in samples and must be an even integer. The coma cutoff must fit
+within the Nyquist frequency, `1 / (2 × pitch)`. The tilt FFT must
+fit the sampled pupil. Change and validate these numerical grids for the
+model you run. Use the detector settings to choose the output image size.
 
 ## Extending Configuration
 

@@ -684,8 +684,8 @@ def test_sensing_matches_pinned_optics_and_detector(modal_reference, index, phot
         )
 
 
-def test_shared_gaussian_priors_keep_each_pinned_prescription():
-    from ao_core.models.sensing import centered_measurement_noise, centroid_noise_prior
+def test_native_reference_gaussian_prior_keeps_pinned_prescription():
+    from ao_core.models.sensing import centroid_noise_prior
 
     path = Path(__file__).with_name("sensor_reference.npz")
     with np.load(path, allow_pickle=False) as saved:
@@ -693,19 +693,6 @@ def test_shared_gaussian_priors_keep_each_pinned_prescription():
         assert_numerical_parity(prior["covariance_pixel2"], saved["instrument_prior"])
         assert prior["centroid_mass_e"] == pytest.approx(
             float(saved["instrument_prior_mass"]), rel=1e-12
-        )
-        noise, details = centered_measurement_noise(
-            [150.0, 1200.0],
-            [0.63, 0.4],
-            [210.0, 190.0],
-            pixel_mas=100.0,
-            angular_scale_mas=111.0,
-            read_noise=0.5,
-            threshold=0.5,
-        )
-        assert_numerical_parity(noise, saved["centered_prior"])
-        assert_numerical_parity(
-            details["spotSecondMomentPixel2"], saved["centered_prior_moments"]
         )
 
 

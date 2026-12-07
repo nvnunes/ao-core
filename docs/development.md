@@ -90,9 +90,19 @@ the individual value or ordered sequence the calculation consumes.
 
 A field point is its Cartesian `(x, y)` offset in arcseconds, with
 `(0, 0)` on axis. An NGS image uses the guide position. Analytical LO
-uses guide positions and photon rates in request order. Fitted batch
-scheduling uses positions and magnitudes. Preserve order when it indexes
-an array or matrix.
+uses guide positions and photon rates in request order. Fitted LO uses
+positions and magnitudes. Preserve order when it indexes an array or matrix.
+
+Round request axes when forming cache entries. Batch scheduling and
+prediction use the original request values.
+
+| Quantity | Rounding | Snap after rounding |
+| --- | --- | --- |
+| Cartesian position (arcsec) | `.6f` | Nearest integer within ±2e-6 arcsec |
+| Wavelength (metres) | `.6e` | — |
+| Magnitude | `.2f` | — |
+| Photon rate (photons/s) | `.2e` | — |
+| Time (seconds) | Exact | — |
 
 ### Other keys
 
@@ -109,14 +119,14 @@ an array or matrix.
 - Resolve configuration fingerprints and fixed request inputs once,
   including HO mode, precision, and the guide-image source. Pass each entry
   method only the inputs it still needs.
-- Return a flat tuple with the entry name first, followed by its inputs.
-  Keep the cache lookup, the calculation and its arguments, and the retention
-  policy visible at the call site.
+- Return a tuple of key inputs. Pass the entry name separately to the cache
+  and keep the calculation, its arguments and the retention policy visible
+  at the call site.
 
 ```python
 key = cache_keys.uncertainty_pupil(wavelength=wavelength_key, max_exposure=max_exposure_key)
 pupil = cache.get_or_compute(
-    key, PupilSampling.prepare, config, wave, *grid, policy="warmup_only",
+    "uncertainty_pupil", key, PupilSampling.prepare, config, wave, *grid, policy="warmup_only",
 )
 ```
 
@@ -155,10 +165,23 @@ preparation incompatible. For example, a new guide-loop solve bumps
 that preserve the stored calculation leave the revisions alone. Changes to
 the serialization contract use the disk format tag.
 
-RAM keys are unchanged. Disk filenames hash the key, retention policy,
-format tag and runtime compatibility fingerprint. Each writable root shares
-one lock and byte budget across revisions, including older entries. Readonly
-roots leave their entries on disk for explicit removal when no longer needed.
+Each entry has a subdirectory named for the entry, such as
+`lo/ho1-lo1/guide_solution/`. Entries without a model revision use
+`entries/<entry_name>/`. Disk filenames hash the entry name, key inputs,
+retention policy, format tag and runtime compatibility fingerprint. Each
+writable root shares one lock and byte budget across revisions.
+
+After workers finish, pass entry names to clear those preparations across
+revisions in the writable path.
+
+```python
+cache.clear_disk_cache(entry_names=("science_optics", "science_ho_psf"))
+```
+
+Older cache files still count toward the disk budget and are eligible for
+full cache cleanup. To reuse files stored in hashed entry directories, stop
+cache users and rename each directory to its entry name under the same model
+revision. The filenames stay the same.
 
 ## Git Hook
 

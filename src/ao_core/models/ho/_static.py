@@ -11,7 +11,6 @@ from .._lag_transfer import CubicLagTransfer
 from ..optics import _pupil_autocorrelation
 from ..pupil import _pupil_tilt_fit
 from ._optics import (
-    NATIVE_OPTICAL_SIDE,
     OpticalPupil,
     coherence_lags,
     diffraction_image,
@@ -167,7 +166,7 @@ def static_diffraction(config, phase, period, image_side):
             lags, side, image_side, origin
         ), side**2 * float(np.sum(amplitude**2))
 
-    side = max(NATIVE_OPTICAL_SIDE, image_side)
+    side = max(config.full_optical_grid_size, image_side)
     pupil = OpticalPupil(
         amplitude, len(amplitude) * pitch, period, side, config.tilt_removal
     )

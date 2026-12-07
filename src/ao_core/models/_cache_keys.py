@@ -5,13 +5,38 @@ from typing import Literal
 
 from astropy import units as u
 
-from ._physical_config import _lo_loop_key
+from ._physical_config import Configuration, _lo_loop_key
 from .cache import CacheKey, _cache_key
+
+
+def _coordinate_key(coordinate):
+    rounded = f"{coordinate:.6f}"
+    value = float(rounded)
+    integer = round(value)
+    if integer - 2e-6 <= value <= integer + 2e-6:
+        return f"{integer:.6f}"
+    return rounded
+
+
+def _position_key(position):
+    return tuple(_coordinate_key(coordinate) for coordinate in position)
+
+
+def _wavelength_key(wavelength):
+    return f"{wavelength:.6e}"
+
+
+def _analytical_asterism_key(asterism):
+    return tuple(
+        (*_position_key((x, y)), f"{photon_rate:.2e}")
+        for x, y, photon_rate in asterism
+    )
 
 
 @dataclass(frozen=True)
 class _ConfigurationKeys:
     ngs_wfs: bytes
+    spot_psf_grid: bytes
     _lo_loop: bytes
     ho_imaging: bytes
     science_imaging: bytes
@@ -20,6 +45,7 @@ class _ConfigurationKeys:
     ho_control: bytes
     science_control: bytes
     lo_control: bytes
+    coma_grid: tuple[float, ...] = ()
     ngs_ho: tuple | None = None
     interpolate_ngs_ho_metrics: str | None = None
     lookup_covariance: str | None = None
@@ -115,13 +141,31 @@ class _ConfigurationKeys:
         )
         reduced_model_grid_key = _cache_key(_reduced_grid_key(settings))
 
+        # Preserve the fingerprints of preparations computed on the original grids.
+        optical_grid = (
+            () if config.full_optical_grid_size == Configuration.full_optical_grid_size
+            else (config.full_optical_grid_size,)
+        )
+        coma_grid = (
+            config.coma_grid_width, config.coma_grid_pitch, config.coma_frequency_cutoff,
+        )
+        if coma_grid == (
+            Configuration.coma_grid_width, Configuration.coma_grid_pitch,
+            Configuration.coma_frequency_cutoff,
+        ):
+            coma_grid = ()
+        tilt_grid = (
+            () if config.tilt_fft_size == Configuration.tilt_fft_size
+            else (config.tilt_fft_size,)
+        )
         ho_control_key = _cache_key(
             atm_key, telescope_key, common_dm_key, lgs_key, lgs_wfs_key,
-            ho_loop_key, ho_reconstruction_key,
+            ho_loop_key, ho_reconstruction_key, *optical_grid,
         )
         science_control_key = _cache_key(science_dm_key, science_command_key)
         return cls(
             ngs_wfs=ngs_wfs_key,
+            spot_psf_grid=_cache_key(config.spot_psf_grid),
             _lo_loop=lo_loop_key,
             ho_imaging=ho_imaging_key,
             science_imaging=science_imaging_key,
@@ -129,7 +173,8 @@ class _ConfigurationKeys:
             _reduced_model_grid=reduced_model_grid_key,
             ho_control=ho_control_key,
             science_control=science_control_key,
-            lo_control=_cache_key(ho_control_key, ngs_wfs_key, lo_loop_key),
+            lo_control=_cache_key(ho_control_key, ngs_wfs_key, lo_loop_key, *coma_grid, *tilt_grid),
+            coma_grid=coma_grid,
         )
 
 
@@ -155,7 +200,10 @@ class CacheKeys:
                 (self.precision,) if self.ho_mode == "full"
                 else (self.precision, self.keys.model_grid(self.ho_mode))
             )
-            ngs_ho = ("calculated", self.keys.ho_control, self.keys.ho_imaging, *numerical_keys)
+            ngs_ho = (
+                "calculated", self.keys.ho_control, self.keys.ho_imaging,
+                self.keys.spot_psf_grid, *numerical_keys,
+            )
         lookup_fourier_centroid_error = None
         if getattr(fitted_lo_lookup, "calculation_dtype", None) == self.precision:
             lookup_fourier_centroid_error = getattr(fitted_lo_lookup, "cache_identity", None)
@@ -180,66 +228,69 @@ class CacheKeys:
     def science_optics(self, *, wavelength) -> CacheKey:
         numerical_keys = self.precision if self.ho_mode == "full" else self.keys.model_grid(self.ho_mode)
         return (
-            "science_optics",
             self.keys.ho_control, self.keys.ho_imaging, self.keys.science_control, self.keys.science_imaging,
-            wavelength, numerical_keys,
+            _wavelength_key(wavelength), numerical_keys,
         )
 
     def ngs_optics(self) -> CacheKey:
         numerical_keys = self.precision if self.ho_mode == "full" else self.keys.model_grid(self.ho_mode)
-        return ("ngs_optics", self.keys.ho_control, self.keys.ho_imaging, self.keys.ngs_wfs, numerical_keys)
+        return (
+            self.keys.ho_control, self.keys.ho_imaging, self.keys.ngs_wfs,
+            self.keys.spot_psf_grid, numerical_keys,
+        )
 
     def sampling_optics(self, *, wavelength) -> CacheKey:
         numerical_keys = self.keys.model_grid(self.ho_mode)
         return (
-            "sampling_optics",
             self.keys.ho_control, self.keys.ho_imaging, self.keys.science_control, self.keys.science_imaging,
-            wavelength, numerical_keys,
+            _wavelength_key(wavelength), numerical_keys,
         )
 
     def science_ho_psf(self, *, wavelength, point=None) -> CacheKey:
-        axis_keys = (wavelength,) if point is None else (wavelength, point)
+        axis_keys = (_wavelength_key(wavelength),)
+        if point is not None:
+            axis_keys += (_position_key(point),)
         numerical_keys = (
             (self.precision,) if self.ho_mode == "full" else (self.precision, self.keys.model_grid(self.ho_mode))
         )
         return (
-            "science_ho_psf",
             self.keys.ho_control, self.keys.ho_imaging, self.keys.science_control, self.keys.science_imaging,
             *axis_keys, *numerical_keys,
         )
 
     def ngs_ho_psf(self, *, ngs=None) -> CacheKey:
-        axis_keys = () if ngs is None else (ngs,)
+        axis_keys = () if ngs is None else (_position_key(ngs),)
         numerical_keys = (
             (self.precision,) if self.ho_mode == "full" else (self.precision, self.keys.model_grid(self.ho_mode))
         )
         return (
-            "ngs_ho_psf",
-            self.keys.ho_control, self.keys.ho_imaging, self.keys.ngs_wfs,
+            self.keys.ho_control, self.keys.ho_imaging, self.keys.ngs_wfs, self.keys.spot_psf_grid,
             *axis_keys, *numerical_keys,
         )
 
     def lo_geometry(self) -> CacheKey:
-        return ("lo_geometry", self.keys.lo_control)
+        return (self.keys.lo_control,)
 
     def guide_solution(self, *, asterism, ngs_sensing_offsets) -> CacheKey:
         return (
-            "guide_solution",
-            self.keys.lo_control, self.keys.ngs_ho, asterism, ngs_sensing_offsets,
+            self.keys.lo_control, self.keys.ngs_ho, _analytical_asterism_key(asterism), ngs_sensing_offsets,
         )
 
     def field_covariance(self, *, asterism, ngs_sensing_offsets, points) -> CacheKey:
         return (
-            "field_covariance",
-            self.keys.lo_control, self.keys.ngs_ho, asterism, ngs_sensing_offsets, points,
+            self.keys.lo_control, self.keys.ngs_ho, _analytical_asterism_key(asterism), ngs_sensing_offsets,
+            tuple(map(_position_key, points)),
         )
 
     def residual_coma(self, *, controller) -> CacheKey:
-        return ("residual_coma", self.keys.ho_control, self.keys.lo_loop(controller))
+        return (self.keys.ho_control, self.keys.lo_loop(controller), *self.keys.coma_grid)
 
     def fourier_noise_otf(self, *, asterism, padded_side, pixel_scale) -> CacheKey:
+        asterism_key = tuple(
+            (_position_key(position), f"{magnitude:.2f}")
+            for position, magnitude in asterism
+        )
         return (
-            "fourier_noise_otf",
             self.keys.interpolate_ngs_ho_metrics,
             self.keys.lookup_covariance,
             self.keys.lookup_coma_response,
@@ -247,17 +298,16 @@ class CacheKeys:
             self.keys.lookup_reconstructor_noise,
             self.keys.lookup_fourier_centroid_error,
             self.zenith_angle,
-            asterism,
+            asterism_key,
             padded_side,
             pixel_scale,
             self.precision,
         )
 
     def uncertainty_pupil(self, *, wavelength, max_exposure) -> CacheKey:
-        axis_keys = (wavelength, max_exposure)
+        axis_keys = (_wavelength_key(wavelength), max_exposure)
         numerical_keys = self.keys.model_grid(self.ho_mode)
         return (
-            "uncertainty_pupil",
             self.keys.ho_control, self.keys.ho_imaging, self.keys.science_control, self.keys.science_imaging,
             self.keys.lo_loop(), numerical_keys, *axis_keys,
         )

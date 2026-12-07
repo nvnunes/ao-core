@@ -22,10 +22,6 @@ from ..reconstruction import modal_covariance_blocks
 from ..residual import wind_aligned_tilt_covariance
 from ._optics import _PupilModes
 
-_COMA_GRID_SIDE = 1024
-_COMA_GRID_WIDTH = 128.0
-_COMA_FREQUENCY_CUTOFF = 1.6
-_TILT_FOURIER_SIDE = 4096
 _TILT_FREQUENCY_ORDER = 24
 _TILT_TRANSVERSE_ORDER = 12
 _TILT_TRANSVERSE_LIMIT = 2.0
@@ -53,11 +49,12 @@ class _ComaFourierResponse:
     frequencies: tuple[np.ndarray, ...]
 
 
-def _coma_frequency_mask():
-    spacing = _COMA_GRID_WIDTH / _COMA_GRID_SIDE
-    fx = np.fft.rfftfreq(_COMA_GRID_SIDE, spacing)[None, :]
-    fy = np.fft.fftfreq(_COMA_GRID_SIDE, spacing)[:, None]
-    mask = (fx * fx + fy * fy < _COMA_FREQUENCY_CUTOFF**2) & ((fx != 0) | (fy != 0))
+def _coma_frequency_mask(configuration):
+    side = configuration.coma_grid_size
+    pitch = configuration.coma_grid_width / side
+    fx = np.fft.rfftfreq(side, pitch)[None, :]
+    fy = np.fft.fftfreq(side, pitch)[:, None]
+    mask = (fx * fx + fy * fy < configuration.coma_frequency_cutoff**2) & ((fx != 0) | (fy != 0))
     return fx, fy, mask
 
 
@@ -90,6 +87,8 @@ class ResidualComaCovarianceModel:
     and corrections in layer order and reuse the same Fourier response.
     """
 
+    grid_width = Configuration.coma_grid_width
+
     @staticmethod
     def prepare_response(
         pupil: _PupilModes, configuration: Configuration
@@ -102,8 +101,8 @@ class ResidualComaCovarianceModel:
         """
         atmosphere = configuration.atmosphere
         phase_wavelength = float(atmosphere.reference_wavelength.to_value(u.m))
-        size, width = _COMA_GRID_SIDE, _COMA_GRID_WIDTH
-        fx, fy, mask = _coma_frequency_mask()
+        size, width = configuration.coma_grid_size, configuration.coma_grid_width
+        fx, fy, mask = _coma_frequency_mask(configuration)
         y, x = mask.nonzero()
         kx, ky = fx[0, x], fy[y, 0]
         tilt = rfft2(
@@ -140,6 +139,7 @@ class ResidualComaCovarianceModel:
         # Preserve the reference calculation precision, including cached state.
         self.dtype = np.dtype(np.float64)
         self.controller = controller
+        self.grid_width = configuration.coma_grid_width
         self.kx, self.ky = fourier.kx, fourier.ky
         self.tilt, self.coma = fourier.tilt, fourier.coma
         if (weights is None) != (corrections is None):
@@ -182,7 +182,7 @@ class ResidualComaCovarianceModel:
             modes,
             self.kx,
             self.ky,
-            _COMA_GRID_WIDTH,
+            self.grid_width,
             inversion_floor=inversion_floor,
             estimator_regularization=estimator_regularization,
         )
@@ -192,7 +192,7 @@ class ResidualComaCovarianceModel:
             float(atmosphere.fried_parameter.to_value(u.m)),
             float(atmosphere.outer_scale.to_value(u.m)),
         )
-        density *= np.where(self.kx == 0, 1.0, 2.0) / _COMA_GRID_WIDTH**2
+        density *= np.where(self.kx == 0, 1.0, 2.0) / self.grid_width**2
         return tuple(
             _ComaLayer(float(height), frequency, density * fraction, correction)
             for height, fraction, frequency, correction in zip(
@@ -269,13 +269,15 @@ class AtmosphericTiltCovarianceModel:
     """
 
     @staticmethod
-    def prepare_response(pupil: _PupilModes) -> LocalCubicPupilResponse:
-        """Prepare tilt Fourier weights from `prepare_pupil_modes()`."""
+    def prepare_response(
+        pupil: _PupilModes, *, fft_size: int = Configuration.tilt_fft_size,
+    ) -> LocalCubicPupilResponse:
+        """Prepare tilt Fourier weights on the requested padded FFT grid."""
         images = np.zeros((2, *pupil.amplitude.shape))
         side = len(pupil.amplitude)
         images[:, pupil.illuminated % side, pupil.illuminated // side] = pupil.tilt
         return LocalCubicPupilResponse(
-            images, pitch_m=pupil.pitch, fft_size=_TILT_FOURIER_SIDE
+            images, pitch_m=pupil.pitch, fft_size=fft_size
         )
 
     def __init__(

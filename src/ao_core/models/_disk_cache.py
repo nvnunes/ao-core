@@ -18,12 +18,14 @@ from typing import Literal
 from weakref import finalize
 
 from . import _revisions
-from .cache import _DEFAULT_RAM_BYTES, _MISS, RamCache, _cache_key
+from .cache import _DEFAULT_RAM_BYTES, _ENTRY_NAME, _MISS, RamCache, _cache_key
 
 _LOG = logging.getLogger(__name__)
 _LOCK_NAME = ".ao-core-lock"
 _TEMP_PREFIX = ".ao-core-pending-"
 _ENTRY_SUFFIX = ".prepared"
+_GENERAL_ENTRIES_DIRECTORY = "entries"
+_LEGACY_ENTRY_DIRECTORY = re.compile(r"entry-[0-9a-f]{64}")
 _DISK_POLICIES = ("ram_and_disk", "warmup_only")
 _REVISION_NAMES = {
     "ho": re.compile(r"ho-[0-9]+"),
@@ -154,28 +156,24 @@ class _DiskCacheDirectory:
         """Observed bytes in published disk entries."""
         return sum(size for _, size, _ in self._disk_entries())
 
-    def clear_disk_cache(self) -> None:
-        """Remove this cache's dedicated directory and all of its contents.
-
-        Call after the workers using this directory have finished. Existing
-        instances keep their RAM entries and stop using the removed disk tier.
-        Open a new DiskCache to use the path again. Repeated calls on the old
-        cache leave any replacement directory alone.
-
-        Cleanup requires write permission on the parent directory. Raises
-        ValueError if the cache directory contains unrelated files.
-        """
+    def clear_disk_cache(self, entry_names) -> None:
+        """Remove named preparations or the cache root while holding its lock."""
         if self.retention == "readonly":
             raise ValueError(f"Cannot clear a readonly disk cache path: {self.directory}")
         with self._reservation(blocking=True) as reserved:
             if not reserved:
                 return
+            if entry_names is not None:
+                for directory in self._entry_directories(entry_names=entry_names):
+                    with self._entry_directory_fd(directory) as directory_fd:
+                        for path, _, _ in self._entries_in(directory):
+                            os.unlink(path.name, dir_fd=directory_fd)
+                return
             cache_entries = {path for path, _, _ in self._disk_entries()}
             pending_files = {path for path in self.directory.glob(_TEMP_PREFIX + "*") if path.is_file()}
             cache_files = cache_entries | pending_files | {self.directory / _LOCK_NAME}
-            directories = [self.directory]
-            for group, revisions in self._revision_directories():
-                directories.extend((group, *revisions))
+            directories = list(self._entry_directories())
+            directories.extend(group for group, _ in self._revision_directories())
             cache_files.update(directories[1:])
             unrelated = {path for directory in directories for path in directory.iterdir()} - cache_files
             if unrelated:
@@ -215,8 +213,9 @@ class _DiskCacheDirectory:
             name = _cache_key(self._format, policy, identity).hex()
         except TypeError:
             return None
-        directory = self.directory / self._model_directories.get(identity[0], "")
-        return directory / (name + _ENTRY_SUFFIX)
+        entry_name = identity[0]
+        group = self._model_directories.get(entry_name, _GENERAL_ENTRIES_DIRECTORY)
+        return self.directory / group / entry_name / (name + _ENTRY_SUFFIX)
 
     def _revision_directories(self):
         """Find recognised revision directories, including obsolete revisions."""
@@ -228,10 +227,25 @@ class _DiskCacheDirectory:
                     if pattern.fullmatch(directory.name) and _is_cache_directory(directory)
                 )
 
-    def _entry_directories(self):
-        yield self.directory
+    def _entry_directories(self, *, entry_names=None):
+        roots = [self.directory]
         for _, revisions in self._revision_directories():
-            yield from revisions
+            roots.extend(revisions)
+        general = self.directory / _GENERAL_ENTRIES_DIRECTORY
+        if _is_cache_directory(general):
+            roots.append(general)
+        for root in roots:
+            if entry_names is None:
+                yield root
+                pattern = _LEGACY_ENTRY_DIRECTORY if root == self.directory else _ENTRY_NAME
+                directories = (path for path in root.iterdir() if pattern.fullmatch(path.name))
+            elif root == self.directory:
+                continue
+            else:
+                directories = (root / name for name in entry_names)
+            for directory in directories:
+                if _is_cache_directory(directory):
+                    yield directory
 
     @contextmanager
     def _entry_directory_fd(self, directory, *, create=False):
@@ -254,15 +268,19 @@ class _DiskCacheDirectory:
         if not self._owns_disk_directory():
             return
         for directory in self._entry_directories():
-            for path in directory.glob("*" + _ENTRY_SUFFIX):
-                if len(path.stem) != 64 or any(ch not in "0123456789abcdef" for ch in path.stem):
-                    continue
-                try:
-                    info = path.lstat()
-                except FileNotFoundError:
-                    continue
-                if S_ISREG(info.st_mode):
-                    yield path, info.st_size, info.st_mtime_ns
+            yield from self._entries_in(directory)
+
+    @staticmethod
+    def _entries_in(directory):
+        for path in directory.glob("*" + _ENTRY_SUFFIX):
+            if len(path.stem) != 64 or any(ch not in "0123456789abcdef" for ch in path.stem):
+                continue
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            if S_ISREG(info.st_mode):
+                yield path, info.st_size, info.st_mtime_ns
 
     def _load(self, key):
         path = self._path(key)
@@ -436,17 +454,31 @@ class DiskCache(RamCache):
         """Observed bytes in published entries at the write path."""
         return 0 if self._write_directory is None else self._write_directory.disk_size_bytes
 
-    def clear_disk_cache(self, *, path: str | Path | None = None) -> None:
-        """Remove one dedicated cache directory after its workers finish.
+    def clear_disk_cache(
+        self,
+        *,
+        path: str | Path | None = None,
+        entry_names: str | Iterable[str] | None = None,
+    ) -> None:
+        """Clear disk entries at the selected path after its workers finish.
 
         The default is the writable path. Readonly paths reject removal.
-        Existing cache instances retain their RAM entries. Reopen the cache
-        to use the removed path again.
+        Pass one entry name or an iterable of names to clear only preparations
+        with those names across model revisions. An empty iterable is a no-op.
+        With no selection, remove the whole dedicated directory and reopen
+        the cache to use that path again. Selective clearing covers files in
+        the current layout. Existing RAM entries stay live.
         """
         directory = self._write_directory if path is None else self._directory_for(path)
         if directory is None:
             raise ValueError("DiskCache has no writable path to clear")
-        directory.clear_disk_cache()
+        if isinstance(entry_names, str):
+            entry_names = (entry_names,)
+        if entry_names is not None:
+            entry_names = tuple(entry_names)
+            if any(not isinstance(name, str) or _ENTRY_NAME.fullmatch(name) is None for name in entry_names):
+                raise ValueError("Invalid cache entry name")
+        directory.clear_disk_cache(entry_names)
 
     def _directory_for(self, path):
         resolved = Path(path).expanduser().resolve()

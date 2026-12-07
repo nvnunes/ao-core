@@ -29,13 +29,13 @@ from .ho._common import (
     _phase_command_batch_size,
     prepare_sensing,
 )
-from .ho._optics import NATIVE_OPTICAL_SIDE, optical_pupil_width
+from .ho._model import _guide_image_sampling
+from .ho._optics import optical_pupil_width
 from .ho._reduced import _reduced_sampling_nodes, has_directional_modal_correction
 from .ho._responses import ShackHartmannWfs
 from .ho._static import original_map_side
-from .lo._analytical import _guide_image_sampling
 from .lo._blur import _CENTROID_FFT_SIDE, centroid_noise_frames
-from .lo._covariance import _COMA_GRID_SIDE, _TILT_FOURIER_SIDE, _coma_frequency_mask
+from .lo._covariance import _coma_frequency_mask
 from .lo._optics import _COMA_ORDERS
 from .lo._sensing import _CENTROID_NODES
 
@@ -96,7 +96,7 @@ class BatchBufferPlan:
 
     @cached_property
     def _coma_nodes(self):
-        return int(np.count_nonzero(_coma_frequency_mask()[2]))
+        return int(np.count_nonzero(_coma_frequency_mask(self.config)[2]))
 
     @cached_property
     def _lenslets(self):
@@ -109,7 +109,7 @@ class BatchBufferPlan:
         projection_only = image_side is None
         pitch = pupil.pitch.to_value(u.m)
         native = len(pupil.amplitude)
-        optical_side = max(ho_model.NATIVE_OPTICAL_SIDE, image_side or 0)
+        optical_side = max(config.full_optical_grid_size, image_side or 0)
         original_map = False
         if not projection_only:
             opd = pupil.science_path_opd if science else pupil.static_opd
@@ -119,14 +119,12 @@ class BatchBufferPlan:
                 if original_map:
                     side = original_map_side(period, pitch, native, image_side)
                 elif varying:
-                    side = max(NATIVE_OPTICAL_SIDE, image_side)
+                    side = optical_side
                 else:
                     side = ho_model._diffraction_fft_side(pitch, period, image_side)
                 return side**2 * (_REAL + 2 * _COMPLEX)
             if original_map:
-                optical_side = ho_model.NATIVE_OPTICAL_SIDE
-        else:
-            optical_side = NATIVE_OPTICAL_SIDE
+                optical_side = config.full_optical_grid_size
         _, spectral_side, fft_side = AtmosphericPhaseModel.grid_sizes(
             period, self._lenslets.pitch, optical_side
         )
@@ -184,9 +182,9 @@ class BatchBufferPlan:
     def _coma_preparation(self):
         diameter = self.config.telescope.diameter.to_value(u.m)
         # The pupil FFTs and the common-mirror projection are separate stages.
+        side = self.config.coma_grid_size
         pupil_fft = _COMA_AXES * (
-            _COMA_GRID_SIDE**2 * _REAL
-            + _COMA_GRID_SIDE * (_COMA_GRID_SIDE // 2 + 1) * _COMPLEX
+            side**2 * _REAL + side * (side // 2 + 1) * _COMPLEX
         )
         return max(pupil_fft, self._finite_ho(4 * diameter, None, 0, science=False))
 
@@ -194,9 +192,7 @@ class BatchBufferPlan:
     def _guide_sampling(self):
         config = self.config
         wave = config.low_order_sources.wavelengths[0]
-        pixel, side = _guide_image_sampling(
-            wave, config.pupil, config.low_order_detector
-        )
+        pixel, side = _guide_image_sampling(config)
         return wave.to_value(u.m) / (pixel * u.pix).to_value(u.rad), side
 
     def _guide_preparation(self, stars):
@@ -242,8 +238,14 @@ class BatchBufferPlan:
         samples = radial * (angular // 2 if factored and angular % 2 == 0 else angular)
         nodes = samples * self.layers
         high_modes = modes - 2
-        # Modal correction, beacon amplitudes and phases, weights and frequencies.
-        correction = nodes * ((2 * high_modes + 5) * _COMPLEX + 4 * _REAL)
+        sources = self.config.high_order_sources
+        n_lgs = (
+            len(sources.directions)
+            if sources is not None and sources.directions is not None
+            else 0
+        )
+        # Modal correction, beacon phases, delay, weights and frequencies.
+        correction = nodes * ((2 * high_modes + n_lgs + 1) * _COMPLEX + 4 * _REAL)
         correction += samples * modes * _COMPLEX
         basis = (reference**2 + points) * modes * _REAL
         pairs = points**2 * (
@@ -419,7 +421,7 @@ class BatchBufferPlan:
         if not fitted:
             lo_peak = max(lo_peak, self._centroid_table_peak(batch))
             # Padded two-channel pupil and its conjugated complex FFT.
-            tilt_fft = 2 * _TILT_FOURIER_SIDE**2
+            tilt_fft = 2 * self.config.tilt_fft_size**2
             lo_peak = max(
                 lo_peak + tilt_fft * _COMPLEX, tilt_fft * (_REAL + 2 * _COMPLEX)
             )

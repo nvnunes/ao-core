@@ -68,6 +68,38 @@ def test_ao_core_ini_rejects_invalid_mode_settings(ini, error):
         Configuration.from_ini(parse_ini(ini))
 
 
+def test_ao_core_ini_resolves_optical_and_covariance_grids():
+    config = Configuration.from_ini(parse_ini(
+        """[ao_core]
+FullOpticalGridSize = 384
+ComaGridWidth = 96
+ComaGridPitch = 0.25
+ComaFrequencyCutoff = 1.5
+TiltFFTSize = 2048
+"""
+    ))
+    assert config.full_optical_grid_size == 384
+    assert config.coma_grid_size == 384
+    assert config.coma_grid_width == 96
+    assert config.coma_grid_pitch == 0.25
+    assert config.coma_frequency_cutoff == 1.5
+    assert config.tilt_fft_size == 2048
+
+
+@pytest.mark.parametrize(
+    ("fields", "error"),
+    [
+        ({"full_optical_grid_size": 255}, "full_optical_grid_size"),
+        ({"tilt_fft_size": 511}, "tilt_fft_size"),
+        ({"coma_grid_pitch": 0.7}, "ComaGridWidth / ComaGridPitch"),
+        ({"coma_frequency_cutoff": 4.1}, "Nyquist"),
+    ],
+)
+def test_ao_core_rejects_invalid_optical_and_covariance_grids(fields, error):
+    with pytest.raises(ValueError, match=error):
+        Configuration(**fields)
+
+
 def test_file_and_direct_inputs_agree(tmp_path):
     path = tmp_path / "system.ini"
     path.write_text(
@@ -205,7 +237,7 @@ LoopDelaySteps_LO = 1
             left = getattr(actual, group.name)
             right = getattr(expected, group.name)
             assert type(left) is type(right)
-            if right is None or isinstance(right, (tuple, SamplingSettings)):
+            if right is None or isinstance(right, (int, float, tuple, SamplingSettings)):
                 assert left == right
                 continue
             for field in fields(right):

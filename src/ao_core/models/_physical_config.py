@@ -24,7 +24,7 @@ from ..io.ini import (
     read_ini_source,
     resolve_ini_path,
 )
-from ._sampling_grid import SamplingSettings
+from ._sampling_grid import _OPTICAL_GRID_INI_FIELDS, SamplingSettings
 from ._units import _PhysicalRecord, _quantity
 from .cache import _cache_key
 
@@ -553,6 +553,13 @@ class Configuration:
 
     ``mirrors`` holds nominal deformable mirror records in the order supplied
     by the ``[DM]`` section. An empty tuple represents absent mirror inputs.
+
+    Attributes:
+        full_optical_grid_size: Base Full HO FFT samples per side.
+        coma_grid_width: Side length of the coma covariance grid, in metres.
+        coma_grid_pitch: Coma covariance sample spacing, in metres.
+        coma_frequency_cutoff: Maximum coma spatial frequency in cycles per metre.
+        tilt_fft_size: Padded tilt pupil FFT samples per side.
     """
 
     telescope: TelescopeConfig | None = None
@@ -569,6 +576,11 @@ class Configuration:
     low_order_loop: LoopConfig | None = None
     pupil: Pupil | None = None
     ngs: tuple[NaturalGuideStar, ...] = ()
+    full_optical_grid_size: int = 512
+    coma_grid_width: float = 128.0
+    coma_grid_pitch: float = 0.125
+    coma_frequency_cutoff: float = 1.6
+    tilt_fft_size: int = 4096
     sampling_uncertainty_model: SamplingSettings = field(
         default_factory=SamplingSettings
     )
@@ -586,6 +598,30 @@ class Configuration:
         object.__setattr__(self, "ngs", ngs)
         if not isinstance(self.sampling_uncertainty_model, SamplingSettings):
             raise TypeError("sampling_uncertainty_model must be SamplingSettings")
+        for name in ("full_optical_grid_size", "tilt_fft_size"):
+            value = getattr(self, name)
+            _count(value, name, 2)
+            if value % 2:
+                raise ValueError(f"{name} must be even")
+            object.__setattr__(self, name, int(value))
+        for name in ("coma_grid_width", "coma_grid_pitch", "coma_frequency_cutoff"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, Real) or not np.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be positive and finite")
+        grid_side = self.coma_grid_width / self.coma_grid_pitch
+        if (
+            not np.isfinite(grid_side) or grid_side < 2
+            or not np.isclose(grid_side, self.coma_grid_size, rtol=1e-12, atol=0)
+            or self.coma_grid_size % 2
+        ):
+            raise ValueError("ComaGridWidth / ComaGridPitch must be an even integer of at least 2")
+        if self.coma_frequency_cutoff > 0.5 / self.coma_grid_pitch:
+            raise ValueError("ComaFrequencyCutoff must be within the coma grid's Nyquist range")
+
+    @property
+    def coma_grid_size(self) -> int:
+        """Return the number of coma covariance samples across the grid."""
+        return round(self.coma_grid_width / self.coma_grid_pitch)
 
     @classmethod
     def from_ini(
@@ -617,6 +653,15 @@ class Configuration:
             raise ValueError(
                 "Specify either [sources_LO] Magnitude or [sensor_LO] NumberPhotons"
             )
+        grid_settings = {}
+        if ini_parser.has_section("ao_core"):
+            section = ini_parser["ao_core"]
+            for key, (name, convert) in _OPTICAL_GRID_INI_FIELDS.items():
+                if key in section:
+                    try:
+                        grid_settings[name] = convert(section[key])
+                    except ValueError as exc:
+                        raise ValueError(f"ao_core.{key} must be a valid {convert.__name__}") from exc
         return cls(
             telescope=telescope_config,
             atmosphere=AtmosphereConfig.from_ini(ini_parser),
@@ -636,6 +681,7 @@ class Configuration:
                 else None
             ),
             sampling_uncertainty_model=SamplingSettings._from_ini(ini_parser),
+            **grid_settings,
         )
 
     @classmethod

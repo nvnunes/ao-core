@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Literal
 import numpy as np
 from astropy import units as u
 
+from ._exposure import whole_frame_counts
 from ._units import _PhysicalRecord, _quantity
 from .cache import RamCache
 from .config import NaturalGuideStar, SourceConfig
@@ -327,14 +328,7 @@ class FullPsfModel:
             raise ValueError("Sampling requires matching native HO and LO frame times")
         maximum = float(exposures.value.max())
         config.sampling_uncertainty_model._science_nodes(maximum)
-        frames = np.rint(exposures.value / dt).astype(int)
-        if np.any(frames < 1) or not np.allclose(
-            frames * dt, exposures.value, rtol=0, atol=1e-12
-        ):
-            raise ValueError(
-                "Sampling requires a positive number of whole native frames"
-            )
-        return frames, dt
+        return whole_frame_counts(exposures, dt), dt
 
     @staticmethod
     def apply_blur(

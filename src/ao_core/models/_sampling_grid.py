@@ -5,6 +5,14 @@ from dataclasses import dataclass, fields
 
 from ._units import _count
 
+_OPTICAL_GRID_INI_FIELDS = {
+    "FullOpticalGridSize": ("full_optical_grid_size", int),
+    "ComaGridWidth": ("coma_grid_width", float),
+    "ComaGridPitch": ("coma_grid_pitch", float),
+    "ComaFrequencyCutoff": ("coma_frequency_cutoff", float),
+    "TiltFFTSize": ("tilt_fft_size", int),
+}
+
 _DEFAULT_SCIENCE_NODES = (
     (0.002, 80, 96),
     (3.0, 80, 144),
@@ -106,6 +114,8 @@ class SamplingSettings:
         else:
             return cls()
         unknown = section.keys() - fields_by_key.keys() - ini_parser.defaults().keys()
+        if section.name == "ao_core":
+            unknown -= _OPTICAL_GRID_INI_FIELDS.keys()
         if unknown:
             keys = ", ".join(sorted(unknown))
             raise ValueError(f"Unknown [{section.name}] keys: {keys}")

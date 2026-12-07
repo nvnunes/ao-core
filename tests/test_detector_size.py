@@ -105,8 +105,10 @@ def test_centroid_jacobian_and_sampled_covariance_use_configured_coordinates(siz
     )
 
 
-@pytest.mark.parametrize("size", [3, 4, 5, 7])
-def test_configured_noise_prior_matches_independent_two_dimensional_pixel_sum(size):
+@pytest.mark.parametrize("size", [3, 4, 5, 7, 52])
+def test_configured_noise_prior_matches_integrated_pixel_flux(size):
+    from scipy.integrate import quad
+
     config, pixels = _detector(size)
     photons, ee, width, scale = 3000, 0.7, 100, 42
     actual, _ = centered_measurement_noise(
@@ -119,15 +121,15 @@ def test_configured_noise_prior_matches_independent_two_dimensional_pixel_sum(si
         threshold=config.threshold.value,
         detector_pixels=pixels,
     )
-    fine_axis = (np.arange(204) - 101.5) * 10
-    x, y = np.meshgrid(fine_axis, fine_axis)
-    gaussian = np.exp(-(x**2 + y**2) / (2 * (width / 2.355) ** 2))
-    gaussian *= photons * ee / gaussian.sum()
-    first = (204 - 4 * size) // 2
-    window = gaussian[first : first + 4 * size, first : first + 4 * size]
-    frame = window.reshape(size, 4, size, 4).sum(axis=(1, 3))
-    mean, variance = subtract_clip_moments(frame, 0.5, 0.5)
     coords = np.arange(size) - (size - 1) / 2
+    sigma = width / (2.355 * 40)
+
+    def density(x):
+        return np.exp(-0.5 * (x / sigma)**2) / (np.sqrt(2 * np.pi) * sigma)
+
+    window = [quad(density, x - 0.5, x + 0.5)[0] for x in coords]
+    frame = np.outer(window, window) * photons * ee
+    mean, variance = subtract_clip_moments(frame, 0.5, 0.5)
     xx, yy = np.meshgrid(coords, coords)
     mass = mean.sum()
     expected = (

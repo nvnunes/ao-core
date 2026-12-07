@@ -161,7 +161,8 @@ def _execute_batch(
             else:
                 key = cache_keys.uncertainty_pupil(wavelength=wavelength_key, max_exposure=max_exposure_key)
                 prepared = cache.get_or_compute(
-                    key, PupilSampling.prepare, wave_config, wave, *grid, policy="warmup_only",
+                    "uncertainty_pupil", key, PupilSampling.prepare, wave_config, wave, *grid,
+                    policy="warmup_only",
                 )
                 pupil = prepared.for_request(atmospheric_lags)
                 del prepared
@@ -522,7 +523,8 @@ def _prepare_science_blur(model, pixel_scale, image_shape, lo, retained, *, cach
             asterism=asterism, padded_side=side, pixel_scale=float(pixel.value),
         )
         otf = model.cache.get_or_compute(
-            key, _centroid_noise_otf, distribution, pixel, side, policy="warmup_only",
+            "fourier_noise_otf", key, _centroid_noise_otf, distribution, pixel, side,
+            policy="warmup_only",
         )
     else:
         otf = _centroid_noise_otf(distribution, pixel, side)

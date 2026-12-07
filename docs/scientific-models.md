@@ -84,8 +84,8 @@ converts a command-displacement record to an OTF at the supplied covariance.
 `FieldCovariance` uses the supplied atmospheric layers, projected beacon
 height, fitting weights and controller settings. It retains the shared
 pupil sampling and phase reference when evaluating a different science band.
-Supply exactly four laser guide stars and a finite, positive beacon height
-that already includes the projection for the observing geometry.
+Supply the laser guide-star directions and their common finite, positive
+beacon height projected for the observing geometry.
 
 For custom metric covariance, use `phase_responses` to combine the modal
 basis, zero-lag covariance, metric influence kernels and pupil coherence.
@@ -97,8 +97,8 @@ to an integer, and pass the same value to `PixelSpot`, `DirectCentroid` and
 `centered_measurement_noise`. The shared configuration reads it from
 `[sensor_LO] FieldOfView`. All three default to five pixels per side.
 Pixel coordinates are centred for odd and even windows; flux and Jacobian
-pixel axes use row-major order. The Gaussian prior retains its wide reference
-field and supports windows up to 51 pixels per side.
+pixel axes use row-major order. The Gaussian prior normalizes over the
+whole plane and integrates the flux within each configured detector pixel.
 
 The lower-level controller kernels operate on numerical arrays.
 `integrator_transition` and `integrator_noise_covariance` assemble the
@@ -117,6 +117,20 @@ no mirrors and no residual HO loop to use it.
 
 Select `HoPsfModel(model="full")` for finite-aperture correction or
 `HoPsfModel(model="reduced")` for modal correction. Full is the default.
+
+`HoPsfModel.predict_ngs(config, positions=...)` renders incident-normalized
+guide spots with the common optical path and the LO wavelength. Use the
+same resolved configuration and cache as an analytical LO prediction to
+prepare its guide optics and spot images.
+
+For tilt-removed Full HO images, use
+`HoPsfModel.predict_sampling_uncertainty(request, prediction, exposures=...)`.
+For guide images from `predict_ngs()`, use
+`predict_ngs_sampling_uncertainty(config, prediction, exposures=...)`.
+These methods apply sampling covariance to the same images used for the mean
+metrics and use the common HO loop cadence. Exposures are a vector of whole
+frames, and the returned metric variances are ordered by exposure and field
+point.
 
 ### Full high-order PSFs
 
@@ -199,8 +213,8 @@ supplies differential refraction and correction chromatism.
 ### Reduced high-order PSFs
 
 Reduced represents LGS measurements and the common-mirror response in a
-pupil mode basis. Supply four LGS directions and a finite beacon height,
-the fitting field, and the common HO loop. Set the residual HO loop to
+pupil mode basis. Supply the LGS directions and their common finite,
+positive beacon height, the fitting field, and the common HO loop. Set the residual HO loop to
 unit gain with one frame of delay to apply the directional modal correction.
 The common loop sets the frame cadence.
 
@@ -364,8 +378,11 @@ incident photon rates. Pass an `ngs_ho` lookup in the request to supply
 geometrically centred guide images and their pixel scale. AO Core calculates
 the guide images with HOPC when the lookup is omitted. Reduced uses a single
 Gaussian. Full uses sampled centroid errors propagated through the LO
-controller. Use the resolved configuration
-shown under [Full PSF Prediction](#full-psf-prediction).
+controller. Use the resolved configuration shown under [Full PSF Prediction](#full-psf-prediction). For Direct Fourier, set
+`LoSensingSettings(noise_model="fourier", fourier_frequency_band=...)`.
+The normalized band gives the requested coverage per frequency axis.
+AO Core divides it by each guide star’s centroid-error SD and retains
+the part covered by the centroid FFT, allowing for interpolation padding.
 
 ```python
 from ao_core.models.lo import LoBlurModel, LoBlurRequest
@@ -436,7 +453,7 @@ Full PSF prediction requires pupil-fit tilt removal. Sampling uncertainty
 supports calculated and fitted LO inputs. Use a geometrically centred detector
 grid and whole-frame exposures up to 20 s at the shared HO and LO cadence.
 The modal correction used for Reduced prediction and both uncertainty
-paths requires four finite laser beacons. An active modal science DM loop
+paths uses the configured laser beacon directions. An active modal science DM loop
 requires unit gain and a one-frame delay. Full mean prediction uses its
 finite-aperture controller.
 

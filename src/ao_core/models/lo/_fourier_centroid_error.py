@@ -30,6 +30,14 @@ def _noise_covariance(value, label):
     return covariance
 
 
+def _noise_otf_frequency(side: int, pixel_scale: u.Quantity) -> NDArray:
+    _count(side, "side", minimum=2)
+    pixel = _quantity(pixel_scale, u.mas, "pixel_scale", ndim=0).value
+    if pixel <= 0:
+        raise ValueError("pixel_scale must be positive.")
+    return np.fft.fftfreq(side, d=pixel)
+
+
 def _conjugate_symmetric(coefficients):
     tolerance = 64 * np.finfo(float).eps * np.max(np.abs(coefficients))
     return np.allclose(coefficients, coefficients[::-1, ::-1].conj(), rtol=0, atol=tolerance)
@@ -186,11 +194,7 @@ class FourierCentroidErrorDistribution(_PhysicalRecord):
         Supply the FFT side length and positive angular pixel scale. Queries
         beyond a table's frequency band raise ValueError.
         """
-        _count(side, "side", minimum=2)
-        pixel = _quantity(pixel_scale, u.mas, "pixel_scale", ndim=0).value
-        if pixel <= 0:
-            raise ValueError("pixel_scale must be positive.")
-        frequency = np.fft.fftfreq(side, d=pixel)
+        frequency = _noise_otf_frequency(side, pixel_scale)
         conjugate_symmetric = all(_conjugate_symmetric(table.coefficients) for table in self.tables)
         row, column = np.indices((side, side))
         if conjugate_symmetric:

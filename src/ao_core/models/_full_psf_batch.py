@@ -524,10 +524,12 @@ def _prepare_science_blur(model, pixel_scale, image_shape, lo, retained, *, cach
         )
         otf = model.cache.get_or_compute(
             "fourier_noise_otf", key, _centroid_noise_otf, distribution, pixel, side,
-            policy="warmup_only",
+            backend=model.backend, precision=model.precision, policy="warmup_only",
         )
     else:
-        otf = _centroid_noise_otf(distribution, pixel, side)
+        otf = _centroid_noise_otf(
+            distribution, pixel, side, backend=model.backend, precision=model.precision,
+        )
 
     def blur(psfs, lo_rows):
         _apply_centroid_error_otf(psfs, lo.residual.noiseless[lo_rows], pixel, otf)

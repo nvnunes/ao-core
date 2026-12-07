@@ -5,11 +5,13 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum, auto
+from functools import partial
 from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 from astropy import units as u
 
+from ._dispatch import dispatch
 from ._exposure import whole_frame_counts
 from ._units import _PhysicalRecord, _quantity
 from .cache import RamCache
@@ -23,6 +25,7 @@ from .lo import (
     LowOrderDistribution,
     SampledCentroidErrorDistribution,
 )
+from .lo._metal_fourier_centroid_error import fourier_noise_otf_mps
 from .lo._supplied import LoInputProvider
 from .optics import (
     apply_finite_fov_otfs,
@@ -399,9 +402,19 @@ def _apply_centroid_error_blur(psfs, distribution, pixel_scale):
     _apply_centroid_error_otf(psfs, distribution.noiseless_covariance, pixel_scale, noise_otf)
 
 
-def _centroid_noise_otf(distribution, pixel_scale, side):
+def _centroid_noise_otf(distribution, pixel_scale, side, *, backend="cpu", precision="float64"):
     if isinstance(distribution, FourierCentroidErrorDistribution):
-        return distribution.noise_otf(side=side, pixel_scale=pixel_scale)
+        return dispatch(
+            backend,
+            precision,
+            {
+                ("cpu", "float32"): distribution.noise_otf,
+                ("cpu", "float64"): distribution.noise_otf,
+                ("mps", "float32"): partial(fourier_noise_otf_mps, distribution),
+            },
+            side=side,
+            pixel_scale=pixel_scale,
+        )
     pixel = float(_quantity(pixel_scale, u.mas, "pixel_scale", 0).value)
     noise_otf, _ = covariance_matched_displacement_otfs(
         distribution.noise_displacements.to_value(u.mas),

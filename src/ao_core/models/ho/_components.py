@@ -143,10 +143,13 @@ class PreparedReconstructor(ABC):
         directions, weights = target
         return self._prediction_matrix(directions, shape, weights=weights)
 
-    def _directional_matrices(self, directions, shape, *, backend):
+    def _directional_matrices(self, directions, shape):
         return [
             self._prediction_matrix(direction[None], shape) for direction in directions
         ]
+
+    def _batched_directional_matrices(self, directions, shape):
+        return self._directional_matrices(directions, shape)
 
 
 class BaseReconstructor(ABC):
@@ -193,15 +196,16 @@ class _PreparedPhaseFit(PreparedReconstructor):
             prior._dtype,
         )
 
-    def _directional_matrices(self, directions, shape, *, backend):
-        if backend == "mps":
-            return self._directional_fit.fit_batch(
-                tangent_directions(directions.to_value(u.rad))
-            )
+    def _directional_matrices(self, directions, shape):
         return [
             self._matrix(direction[None], None, self._prior._dtype)
             for direction in directions
         ]
+
+    def _batched_directional_matrices(self, directions, shape):
+        return self._directional_fit.fit_batch(
+            tangent_directions(directions.to_value(u.rad))
+        )
 
 
 class PhaseFitReconstructor(BaseReconstructor):
@@ -257,7 +261,7 @@ class MatrixReconstructor(BaseReconstructor, PreparedReconstructor):
     def _common_matrix(self, target, shape):
         return self._matrix
 
-    def _directional_matrices(self, directions, shape, *, backend):
+    def _directional_matrices(self, directions, shape):
         return [self._matrix] * len(directions)
 
     def matrix(

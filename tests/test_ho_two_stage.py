@@ -131,7 +131,7 @@ def test_two_stage_residual_covariance_matches_direct_phase_subtraction():
         tilt_modes,
         rows,
         [science_command_weights],
-        np.zeros((1, 2)),
+        np.zeros((1, 1, 2)),
         gain,
     )
     phase_command = result.field_cross(*field_inputs)[0]

@@ -248,21 +248,20 @@ class MpsScienceCommandQueries:
                 result += self._mean_cross(density, footprint)
         return slopes, means
 
-    def common_cross(self, directions, mean_modes):
-        slopes, means = self._cross_streams(directions, mean_modes)
-        return slopes[0] @ self.common_rows + means @ self.common_means
-
-    def two_stage_streams(self, directions, joint):
-        """Submit the field's Metal queries before science fits are needed."""
-        modes = (
-            np.concatenate((projected, delayed_rhs, delay * projected))
-            for projected, delayed_rhs, delay in joint.mean_modes
-        )
+    def field_terms(self, directions, *, modes, joint):
+        """Submit pupil/slope and pupil/mean queries before collecting the science fit."""
+        if joint is not None:
+            modes = (
+                np.concatenate((projected, delayed_rhs, delay * projected))
+                for projected, delayed_rhs, delay in joint.mean_modes
+            )
         return self._cross_streams(directions, modes)
 
-    def contract_two_stage_cross(self, streams, science_command_weights):
+    def phase_command_cross(self, streams, science_command_weights):
         slopes, means = streams
         common = slopes[0] @ self.common_rows + means @ self.common_means
+        if science_command_weights is None:
+            return common
         rows = self._upload(science_command_weights, np.float32)
         delayed = self.gain * rows
         science = slopes[1] @ delayed.transpose(-1, -2)

@@ -195,6 +195,11 @@ def slope_fit_values(kernels, lags, scale):
     )
 
 
+def layer_footprints(layers, directions):
+    """Project all field directions onto each atmospheric layer."""
+    return np.asarray([layer.height * directions for layer in layers])
+
+
 def science_command(
     grid,
     layers,
@@ -204,20 +209,16 @@ def science_command(
     tilt_modes,
     mean_modes,
     command_means,
-    directions,
+    footprints,
     *,
     dtype=np.float64,
-    queries=None,
 ):
     """Contract phase/command cross moments for the requested lines of sight."""
-    if queries is not None:
-        return queries.common_cross(directions, mean_modes)
     queries = ScienceCommandQueries(grid, lenslets, pupil, tilt_modes, dtype=dtype)
-    cross = np.zeros((len(directions), len(pupil.points), len(weights)))
-    for layer, modes in zip(layers, mean_modes, strict=True):
+    cross = np.zeros((footprints.shape[1], len(pupil.points), len(weights)))
+    for layer, modes, points in zip(layers, mean_modes, footprints, strict=True):
         kernels = queries.slope_kernels(layer, layer.temporal)
-        for result, direction in zip(cross, directions, strict=True):
-            footprint = layer.height * direction
+        for result, footprint in zip(cross, points, strict=True):
             queries.add_slope_cross(result, layer, kernels, footprint, weights)
             result += queries.mean_cross(layer, modes, footprint) @ command_means.T
     return cross

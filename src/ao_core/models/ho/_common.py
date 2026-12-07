@@ -347,7 +347,7 @@ def _field_batches(directions, batch_size, prepare_science):
         slice(first, first + batch_size)
         for first in range(0, len(directions), batch_size)
     )
-    if prepare_science is None:
+    if prepare_science is None or not len(directions):
         yield ((batch, None) for batch in batches)
         return
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ao-science-dm")

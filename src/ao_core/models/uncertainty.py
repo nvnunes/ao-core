@@ -4,20 +4,24 @@ from __future__ import annotations
 
 from copy import copy
 from dataclasses import dataclass, replace
+from functools import partial
 
 import numpy as np
 from astropy import units as u
 from scipy.linalg import block_diag
 
+from ._dispatch import dispatch
 from ._exposure import atmospheric_lags
 from ._reference_psf import MeanPsf
 from ._sampling_grid import SamplingSettings
+from ._sensor import _CpuSensorPropagation
+from ._sensor_metal import MpsSensorPropagation
 from ._units import _PhysicalRecord
 from .control import integrator_noise_lags
 from .ho._modal import ModalHoCorrection, _required, project_modal_geometry
 from .pupil import ARCSEC, make_pupil, optical_pupil
 from .residual import FieldCovariance
-from .sensing import diffraction_calibration, optical_mean, sensor_response
+from .sensing import diffraction_calibration, sensor_response
 
 __all__ = [
     "MeanPsf",
@@ -131,11 +135,14 @@ def _prepare_sensing(
     )
     reference_wave = float(configuration.atmosphere.reference_wavelength.to_value(u.m))
     detector = configuration.low_order_detector
-    propagation = None
-    if device == "mps":
-        from ._sensor_metal import MpsSensorPropagation
-
-        propagation = MpsSensorPropagation(optical)
+    precision = "float32" if device == "mps" else "float64"
+    cpu = partial(_CpuSensorPropagation, derivative_workers=sensor_workers)
+    methods = {
+        ("cpu", "float32"): cpu,
+        ("cpu", "float64"): cpu,
+        ("mps", "float32"): MpsSensorPropagation,
+    }
+    propagation = dispatch(device, precision, methods, optical)
     conversion, _ = diffraction_calibration(
         optical, pixel, pitch, propagation=propagation
     )
@@ -162,15 +169,7 @@ def _prepare_sensing(
     for count, theta in zip(photons, directions, strict=True):
         covariance = field.ngs_ho_covariance(theta) * (wavelength / sensing_wave) ** 2
         modes = range(2, len(pupil.basis))
-        if propagation is None:
-            image, derivatives = optical_mean(
-                optical,
-                covariance,
-                modes,
-                derivative_workers=sensor_workers,
-            )
-        else:
-            image, derivatives = propagation.calculate(covariance, modes)
+        image, derivatives = propagation.calculate(covariance, modes)
         gain, innovation, response, _ = sensor_response(
             image,
             derivatives,

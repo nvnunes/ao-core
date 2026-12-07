@@ -197,27 +197,57 @@ def optical_mean(pupil, covariance, derivative_modes=(), *, derivative_workers=1
     Derivatives are with respect to added phase in the supplied mode basis.
     Tilt is absent from the shape covariance. No saved OOMAO PSF is consumed.
     """
+    return _optical_mean(
+        pupil, covariance, derivative_modes,
+        derivative_workers=derivative_workers, precision="float64",
+    )
+
+
+class _CpuSensorPropagation:
+    def __init__(self, pupil, *, precision, derivative_workers):
+        self.pupil = pupil
+        self.precision = precision
+        self.derivative_workers = derivative_workers
+
+    def calculate(self, covariance, derivative_modes=()):
+        return _optical_mean(
+            self.pupil, covariance, derivative_modes,
+            derivative_workers=self.derivative_workers, precision=self.precision,
+        )
+
+
+def _optical_mean(pupil, covariance, derivative_modes, *, derivative_workers, precision):
+    single = precision == "float32"
     mask = pupil.amplitude > 0
     y, x = np.nonzero(mask)
     size = pupil.optical_size
     modes = tuple(derivative_modes)
     amplitude = pupil.amplitude[mask]
     normalization = size**2 * np.sum(amplitude**2)
+    basis = pupil.basis
+    static = pupil.ncpa
+    complex_dtype = np.complex64 if single else np.complex128
+    if single:
+        normalization = np.float32(normalization)
+        amplitude = amplitude.astype(np.float32, copy=False)
+        basis = basis.astype(np.float32, copy=False)
+        covariance = covariance.astype(np.float32, copy=False)
+        static = static.astype(np.float32, copy=False)
     if not modes and not np.any(covariance):
         # With no random phase the OTF is a pupil autocorrelation. The
         # half-pixel centering is the same phase ramp on the pupil field.
-        field = np.zeros((size, size), dtype=complex)
-        field[y, x] = amplitude * np.exp(1j * (pupil.ncpa - np.pi * (x + y) / size))
+        field = np.zeros((size, size), dtype=complex_dtype)
+        field[y, x] = amplitude * np.exp(1j * (static - np.pi * (x + y) / size))
         return np.abs(fftshift(fft2(field))) ** 2 / normalization, []
 
-    coherence = pupil.basis.T @ covariance @ pupil.basis
+    coherence = basis.T @ covariance @ basis
     variance = coherence.diagonal().copy()
     _phase_difference_variance_inplace(coherence, variance, variance)
     # Zero static phase lets the pair weights remain real through lag accumulation.
-    static_phase = np.any(pupil.ncpa)
+    static_phase = np.any(static)
     coherence = _coherence_from_variance_buffer(
         coherence,
-        phase_exponent=1j * (pupil.ncpa[:, None] - pupil.ncpa[None])
+        phase_exponent=1j * (static[:, None] - static[None])
         if static_phase
         else None,
     )
@@ -232,24 +262,32 @@ def optical_mean(pupil, covariance, derivative_modes=(), *, derivative_workers=1
     # the native even-grid diffraction phasor instead of introducing half-pixel tilt.
     frequency = np.fft.fftfreq(size)
     centering = np.exp(-1j * np.pi * (frequency[:, None] + frequency[None]))
+    centering = centering.astype(complex_dtype, copy=False)
 
     def propagate(values, factor=1):
-        otf = _sum_pairs_by_lag(values, lag_ids, size**2).reshape(size, size)
-        return _image_from_otf(otf * centering * factor) / normalization
+        if single:
+            # bincount accumulates in float64, so use float32 lag bins here.
+            otf = np.zeros(size**2, dtype=values.dtype)
+            np.add.at(otf, lag_ids, values.ravel())
+        else:
+            otf = _sum_pairs_by_lag(values, lag_ids, size**2)
+        return _image_from_otf(otf.reshape(size, size) * centering * factor) / normalization
 
     image = propagate(coherence)
-    if image.min() < -1e-12 or abs(image.sum() - 1) > 1e-10:
+    min_tolerance, flux_tolerance = (1e-7, 1e-5) if single else (1e-12, 1e-10)
+    if image.min() < -min_tolerance or abs(image.sum() - 1) > flux_tolerance:
         raise ValueError("Optical mean lost positivity or incident flux")
     accumulate = (
         _derivative_accumulator()
         if modes
+        and not single
         and not static_phase
         and np.allclose(covariance, covariance.T, rtol=1e-12, atol=1e-14)
         else None
     )
     if accumulate is None:
         derivatives = [
-            propagate((pupil.basis[m, :, None] - pupil.basis[m, None]) * coherence, 1j)
+            propagate((basis[m, :, None] - basis[m, None]) * coherence, 1j)
             for m in modes
         ]
     else:

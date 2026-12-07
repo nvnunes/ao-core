@@ -188,26 +188,25 @@ class TwoStageCovariance:
         tilt_modes,
         common_rows,
         science_command_weights,
-        directions,
+        footprints,
         gain,
         *,
         dtype=np.float64,
     ):
         queries = ScienceCommandQueries(grid, lenslets, pupil, tilt_modes, dtype=dtype)
-        common = np.zeros((len(directions), len(pupil.points), len(common_rows)))
+        common = np.zeros((footprints.shape[1], len(pupil.points), len(common_rows)))
         science_cross = np.zeros(
-            (len(directions), len(pupil.points), len(science_command_weights[0]))
+            (footprints.shape[1], len(pupil.points), len(science_command_weights[0]))
         )
         feedback_rows = [-rows @ self.feedback for rows in science_command_weights]
         mean_rows = [rows @ self.science_mean_map for rows in science_command_weights]
-        for layer, (projected, delayed_rhs, delay) in zip(
-            layers, self.mean_modes, strict=True
+        for layer, (projected, delayed_rhs, delay), points in zip(
+            layers, self.mean_modes, footprints, strict=True
         ):
             primary = queries.slope_kernels(layer, layer.temporal)
             free = queries.slope_kernels(layer, 1)
             modes = np.concatenate((projected, delayed_rhs, delay * projected))
-            for index, direction in enumerate(directions):
-                footprint = layer.height * direction
+            for index, footprint in enumerate(points):
                 queries.add_slope_cross(
                     common[index], layer, primary, footprint, common_rows
                 )

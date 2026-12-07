@@ -9,6 +9,7 @@ from scipy import fft
 from ._atmosphere import AtmosphericPhaseModel, science_azimuths
 from ._chromatic import ChromaticPhaseModel
 from ._common import prepare_correction
+from ._covariance import layer_footprints
 from ._model import HoPsfModel
 from ._optics import OpticalPupil
 from ._responses import tangent_directions
@@ -86,7 +87,6 @@ def input_band_budget(config):
     field_rows = correction.science_reconstructor._directional_matrices(
         sky_directions,
         (len(correction.science_dm.actuator_positions), lenslets.slope_count),
-        backend="cpu",
     )
 
     def stage_moments(forward_layers, temporal_covariance):
@@ -111,7 +111,7 @@ def input_band_budget(config):
                 tilt,
                 common_rows,
                 [rows],
-                direction[None],
+                layer_footprints(forward_layers, direction[None]),
                 gain,
             )[0]
             cov = joint.command_covariance(rows)

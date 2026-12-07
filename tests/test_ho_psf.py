@@ -1312,7 +1312,7 @@ def test_mixed_precision_corrected_prediction(
 
     def track_cross(self, *args, dtype):
         if backend == "mps":
-            assert dtype == np.float64
+            assert np.dtype(dtype) == np.float64
         return record_cross(field_cross(self, *args, dtype=dtype), dtype)
 
     optical_dtypes = []
@@ -1327,7 +1327,7 @@ def test_mixed_precision_corrected_prediction(
     if backend == "mps":
         integrate = _metal.MpsPupilOptics.coherence_lags
         query_type = _metal_queries.MpsScienceCommandQueries
-        contract = query_type.contract_two_stage_cross
+        contract = query_type.phase_command_cross
 
         def track_metal_optics(self, *args):
             optical_dtypes.append("float32")
@@ -1338,7 +1338,7 @@ def test_mixed_precision_corrected_prediction(
             assert cross.device.type == "mps"
             return record_cross(cross, np.float32)
 
-        monkeypatch.setattr(query_type, "contract_two_stage_cross", track_metal_cross)
+        monkeypatch.setattr(query_type, "phase_command_cross", track_metal_cross)
         monkeypatch.setattr(_metal.MpsPupilOptics, "coherence_lags", track_metal_optics)
     model = HoPsfModel(backend=backend, precision="float32")
     first_batch = 2 if backend == "mps" else 3
@@ -1574,7 +1574,7 @@ def test_supplied_common_matrix_matches_direct_covariance_and_psf(
     monkeypatch.setattr(_atmosphere.AtmosphericPhaseModel, "tail", no_tail)
 
     captured = {}
-    render = _model.coherence_image
+    render = _optics.coherence_lags
 
     def capture(pupil, residual, *args, **kwargs):
         captured["residual"] = residual
@@ -1588,7 +1588,7 @@ def test_supplied_common_matrix_matches_direct_covariance_and_psf(
             captured["science_dm"] = dm
             return fit
 
-    monkeypatch.setattr(_model, "coherence_image", capture)
+    monkeypatch.setattr(_optics, "coherence_lags", capture)
     prediction_request = HoPsfRequest(config=config)
     layout = HoPsfModel().command_layout(prediction_request, stage="common")
     positions = layout.actuator_positions.to_value(u.m)

@@ -15,6 +15,13 @@ from astropy import units as u
 from astropy.io import fits
 from scipy.ndimage import affine_transform
 
+from ao_core.dispatch import (
+    Backend,
+    Equivalence,
+    Precision,
+    dispatch,
+    equivalence_scope,
+)
 from ao_core.stats import PsfMetadata
 
 if TYPE_CHECKING:
@@ -24,7 +31,6 @@ if TYPE_CHECKING:
 
 from ...io.ini import IniSource, resolve_ini_path
 from .._cache_keys import CacheKeys, _ConfigurationKeys
-from .._dispatch import dispatch
 from .._physical_config import (
     _field_point_key,
     _open_fingerprinted_file,
@@ -83,6 +89,14 @@ from ._static import (
     static_diffraction,
 )
 from ._two_stage import TwoStageCovariance
+
+
+def _ho_array_summary(array):
+    if not isinstance(array, np.ndarray):
+        array = array.cpu().numpy()
+    amplitude = np.abs(array)
+    return np.array([np.sqrt(np.mean(amplitude**2)), np.max(amplitude)])
+
 
 _HO_IMAGE_CACHE_POLICY = "warmup_only"
 
@@ -675,8 +689,8 @@ class HoPsfModel:
         model: Literal["full", "reduced"] = "full",
         components: HoPsfModel.Components | None = None,
         cache: RamCache | None = None,
-        backend: Literal["cpu", "mps"] = "cpu",
-        precision: Literal["float64", "float32"] | None = None,
+        backend: str = Backend.CPU,
+        precision: str | None = None,
     ):
         """Select scientific components, execution backend and precision.
 
@@ -717,19 +731,19 @@ class HoPsfModel:
             raise ValueError("Custom components require the Full HO PSF model")
         if components is not None and not isinstance(components, self.Components):
             raise TypeError("components must be HoPsfModel.Components")
-        if backend not in ("cpu", "mps"):
+        if backend not in (Backend.CPU, Backend.MPS):
             raise ValueError("HO PSF backend must be 'cpu' or 'mps'")
         if precision is None:
-            precision = "float32" if backend == "mps" else "float64"
-        if precision not in ("float64", "float32"):
+            precision = Precision.F32 if backend == Backend.MPS else Precision.F64
+        if precision not in Precision:
             raise ValueError("HO PSF precision must be 'float64' or 'float32'")
-        if backend == "mps":
-            if precision != "float32":
+        if backend == Backend.MPS:
+            if precision != Precision.F32:
                 raise ValueError("HO PSF backend='mps' requires precision='float32'")
             require_mps()
         self._model = model
         self._backend = backend
-        self._precision = precision
+        self._precision = Precision(precision)
         self._components = components
         if cache is not None and not isinstance(cache, RamCache):
             raise TypeError("cache must be a RamCache")
@@ -751,12 +765,12 @@ class HoPsfModel:
         return self._model
 
     @property
-    def backend(self) -> Literal["cpu", "mps"]:
+    def backend(self) -> str:
         """The resolved execution backend."""
         return self._backend
 
     @property
-    def precision(self) -> Literal["float64", "float32"]:
+    def precision(self) -> Precision:
         """The resolved numerical precision policy."""
         return self._precision
 
@@ -1330,7 +1344,7 @@ class HoPsfModel:
             weights = science_fit(sky_directions[batch]) if science_fit is not None else None
             footprints = layer_footprints(state.correction.layers, directions[batch])
             cross = state.phase_command_cross(footprints, weights, precision=precision)
-            yield batch, weights, cross, state.optics
+            yield batch, weights, cross, state.optics, Backend.CPU
 
     def _mps_field_covariances(self, state, sky_directions, directions):
         """Fit the science commands ahead on CPU while Metal evaluates the field."""
@@ -1343,7 +1357,7 @@ class HoPsfModel:
                 weights = take_weights() if take_weights is not None else None
                 cross = queries.phase_command_cross(terms, weights)
                 del terms
-                yield batch, weights, cross, workspace
+                yield batch, weights, cross, workspace, Backend.MPS
 
     def _predict_corrected(self, config, period, wavelength, image_side, phase, cache_keys):
         """Evaluate the field with compatible Full optical preparation."""
@@ -1353,74 +1367,101 @@ class HoPsfModel:
         prepared, correction, joint = state.optics, state.correction, state.joint
         pupil, optics = prepared.pupil, prepared.original_map
         grid, layers = correction.grid, correction.layers
-        field_methods = {
-            ("cpu", "float32"): self._cpu_field_covariances,
-            ("cpu", "float64"): self._cpu_field_covariances,
-            ("mps", "float32"): self._mps_field_covariances,
-        }
-        coherence_methods = {
-            ("cpu", "float32"): self._cpu_coherence_lags,
-            ("cpu", "float64"): self._cpu_coherence_lags,
-            ("mps", "float32"): self._mps_coherence_lags,
-        }
         dtype = np.dtype(self.precision)
         sky_directions = config.science_sources.directions.to(u.rad)
         azimuths = science_azimuths(config.science_sources)
         directions = tangent_directions(sky_directions.value)
         images = np.empty((len(directions), image_side, image_side))
-        groups = dispatch(self.backend, self.precision, field_methods, state, sky_directions, directions)
-        with closing(groups):
-            for batch, science_weights, cross, pupil_optics in groups:
-                for index, (image, azimuth, phase_command) in enumerate(
-                    zip(images[batch], azimuths[batch], cross, strict=True)
-                ):
-                    command_covariance = (
-                        state.common_covariance if science_weights is None
-                        else joint.command_covariance(science_weights[index])
-                    )
-                    chromatic = state.chromatic_model.power(
-                        grid, layers, pupil.side, state.cutoff, azimuth
-                    )
-                    phase_residual = self._calculate_phase_residual(
-                        pupil,
-                        state.source,
-                        chromatic,
-                        state.auxiliary_modes,
-                        state.working_basis,
-                        command_covariance,
-                        phase_command,
-                        dtype,
-                    )
-                    try:
-                        lags = dispatch(
-                            self.backend, self.precision, coherence_methods,
-                            state, pupil_optics, phase_residual,
+        with equivalence_scope("field_phase_command_covariance") as field_scope:
+            groups = dispatch(
+                "ho_field_covariances",
+                self.backend,
+                self.precision,
+                {
+                    (Backend.CPU, Precision.F32): self._cpu_field_covariances,
+                    (Backend.CPU, Precision.F64): self._cpu_field_covariances,
+                    (Backend.MPS, Precision.F32): self._mps_field_covariances,
+                },
+                state,
+                sky_directions,
+                directions,
+                equivalence=Equivalence(skip="Backends yield differently partitioned groups and optics"),
+            )
+            with closing(groups):
+                for batch, science_weights, cross, pupil_optics, backend in groups:
+                    for index, (image, azimuth, phase_command) in enumerate(
+                        zip(images[batch], azimuths[batch], cross, strict=True)
+                    ):
+                        field_scope.result(
+                            phase_command,
+                            equivalence=Equivalence(summarize=_ho_array_summary, rtol=1e-5, atol=1e-12),
                         )
-                        if lags is not None:
-                            image[:] = self._image_from_lags(prepared, lags)
-                            continue
-                    except InvalidCovarianceOptics:
-                        if state.probe_pairs is None:
-                            raise
-
-                    # Rebuild the cross moments for this point before rendering in
-                    # float64. The fitted commands and joint covariance can be reused.
-                    point = slice(index, index + 1)
-                    point_weights = (
-                        None if science_weights is None else science_weights[point]
-                    )
-                    precise_cross = state.phase_command_cross(
-                        layer_footprints(layers, directions[batch][point]),
-                        point_weights, precision="float64"
-                    )[0]
-                    phase_residual = replace(
-                        phase_residual,
-                        basis=state.basis,
-                        phase_command=precise_cross,
-                        dtype=np.dtype(np.float64),
-                    )
-                    lags = self._cpu_coherence_lags(state, prepared, phase_residual)
-                    image[:] = self._image_from_lags(prepared, lags)
+                        command_covariance = (
+                            state.common_covariance if science_weights is None
+                            else joint.command_covariance(science_weights[index])
+                        )
+                        chromatic = state.chromatic_model.power(
+                            grid, layers, pupil.side, state.cutoff, azimuth
+                        )
+                        phase_residual = self._calculate_phase_residual(
+                            pupil,
+                            state.source,
+                            chromatic,
+                            state.auxiliary_modes,
+                            state.working_basis,
+                            command_covariance,
+                            phase_command,
+                            dtype,
+                        )
+                        with equivalence_scope(
+                            "pupil_coherence", key=batch.start + index,
+                        ) as coherence_scope:
+                            try:
+                                lags = dispatch(
+                                    "ho_pupil_coherence_lags",
+                                    backend,
+                                    self.precision,
+                                    {
+                                        (Backend.CPU, Precision.F32): self._cpu_coherence_lags,
+                                        (Backend.CPU, Precision.F64): self._cpu_coherence_lags,
+                                        (Backend.MPS, Precision.F32): self._mps_coherence_lags,
+                                    },
+                                    state,
+                                    pupil_optics,
+                                    phase_residual,
+                                    # Match the backend that prepared the pupil optics.
+                                    fallbacks={Backend.MPS: None},
+                                    equivalence=Equivalence(skip="Backends use different prepared optics and retry paths"),
+                                )
+                                if lags is not None:
+                                    image[:] = self._image_from_lags(prepared, lags)
+                            except InvalidCovarianceOptics:
+                                if state.probe_pairs is None:
+                                    raise
+                                lags = None
+                            if lags is None:
+                                # Rebuild the cross moments for this point before rendering in
+                                # float64. The fitted commands and joint covariance can be reused.
+                                point = slice(index, index + 1)
+                                point_weights = (
+                                    None if science_weights is None else science_weights[point]
+                                )
+                                precise_cross = state.phase_command_cross(
+                                    layer_footprints(layers, directions[batch][point]),
+                                    point_weights, precision=Precision.F64
+                                )[0]
+                                phase_residual = replace(
+                                    phase_residual,
+                                    basis=state.basis,
+                                    phase_command=precise_cross,
+                                    dtype=np.dtype(np.float64),
+                                )
+                                lags = self._cpu_coherence_lags(state, prepared, phase_residual)
+                                image[:] = self._image_from_lags(prepared, lags)
+                            coherence_scope.result(
+                                lags,
+                                equivalence=Equivalence(summarize=_ho_array_summary, rtol=1e-5, atol=1e-12),
+                            )
         flux = pupil.full_flux if optics is None else optics.full_flux
         return images, flux
 

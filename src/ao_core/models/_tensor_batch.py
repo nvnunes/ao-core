@@ -13,6 +13,8 @@ import math
 import numpy as np
 from scipy.fft import next_fast_len
 
+from ao_core.dispatch import Backend
+
 TENSOR_LAG_WORK_ELEMENTS = 1 << 22
 TENSOR_QUADRATIC_WORK_BYTES = 128 * 1024**2
 TENSOR_UPLOAD_BLOCK_BYTES = 64 * 1024**2
@@ -40,13 +42,13 @@ class TensorBatch:
     ):
         import torch
 
-        if device not in ("cpu", "mps"):
+        if device not in (Backend.CPU, Backend.MPS):
             raise ValueError("Tensor batches require cpu or mps")
-        if device == "mps" and not torch.backends.mps.is_available():
+        if device == Backend.MPS and not torch.backends.mps.is_available():
             raise RuntimeError("MPS was requested but no Metal device is available")
         self.torch, self.device = torch, torch.device(device)
-        self.real_dtype = torch.float64 if device == "cpu" else torch.float32
-        self.complex_dtype = torch.complex128 if device == "cpu" else torch.complex64
+        self.real_dtype = torch.float64 if device == Backend.CPU else torch.float32
+        self.complex_dtype = torch.complex128 if device == Backend.CPU else torch.complex64
         self.nmodes, self.bin_count = context.nmodes, context.bin_count
         self.count, self.retained = round(context.period / native_dt), retained
         self.native_dt, self.scale = native_dt, context.scale

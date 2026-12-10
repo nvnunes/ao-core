@@ -4,13 +4,14 @@ import numpy as np
 import pytest
 from astropy import units as u
 
+from ao_core.dispatch import Precision
 from ao_core.models import FullPsfModel, FullPsfRequest
 from ao_core.models.config import LoopConfig, NaturalGuideStar, SourceConfig
 from ao_core.models.ho import HoPsfConfiguration, HoPsfModel
 
 
 @pytest.mark.parametrize("variant", ["reduced", "full"])
-@pytest.mark.parametrize("precision", ["float32", "float64"])
+@pytest.mark.parametrize("precision", [Precision.F32, Precision.F64])
 def test_fractional_exposure_fails_before_preparation(variant, precision, monkeypatch):
     loop = LoopConfig(frame_rate=500 * u.Hz, gain=0.3 * u.one, delay_frames=2)
     config = HoPsfConfiguration(

@@ -7,6 +7,8 @@ from typing import Literal
 import numpy as np
 from astropy import units as u
 
+from ao_core.dispatch import Precision
+
 from ._exposure import atmospheric_lags, sampled_lag_indices, whole_frame_counts
 from ._full_psf import FullPsfUncertainty
 from ._metric_covariance import pupil_metric_lags
@@ -28,8 +30,8 @@ class SamplingUncertaintyModel:
         self,
         *,
         model: Literal["reduced", "full"],
-        backend: Literal["cpu", "mps"],
-        precision: Literal["float32", "float64"],
+        backend: str,
+        precision: Precision,
     ):
         self._model = model
         self._backend = backend

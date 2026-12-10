@@ -178,12 +178,13 @@ grid and returns `float64` images. Divide `prediction.psfs` by the shared
 `prediction.full_flux` to express intensities as fractions of the total
 uncropped flux.
 
-Use `HoPsfModel(backend="cpu", precision="float32")` for mixed-precision
+Import `Backend` and `Precision` from `ao_core.dispatch`.
+Use `HoPsfModel(backend=Backend.CPU, precision=Precision.F32)` for mixed-precision
 execution. It uses float32 for science DM spline sampling, phase–command
 slope products, residual covariance blocks and atmospheric pupil-pair
 integration. The phase–sensor-mean spectral products and inverse FFTs use
 complex64.
-CPU defaults to `precision="float64"`. Physical coordinates, spline
+CPU defaults to `precision=Precision.F64`. Physical coordinates, spline
 preparation, reconstruction solves, and two-stage command covariance
 assembly use float64. CPU execution also sums cross moments in float64.
 Static diffraction, original-map transfer and detector transforms also use
@@ -194,9 +195,9 @@ a phase-variance or intensity check, the model recomputes that point's
 cross moments and renders it once in float64. A failed float64 check
 raises an error.
 
-Select `backend="mps"` to run phase–command slope queries and spectral
+Select `backend=Backend.MPS` to run phase–command slope queries and spectral
 products, residual covariance assembly, and pupil-pair integration on
-Metal. MPS defaults to and requires `precision="float32"`. It requires the
+Metal. MPS defaults to and requires `precision=Precision.F32`. It requires the
 `metal` extra, an available MPS device, and a PyTorch build with Metal
 shader compilation. Metal queries two field points at a time and retains
 phase spline planes within a 512 MiB device cache. Cross moments stay on
@@ -229,7 +230,7 @@ compact samples for atmospheric phase. Full weights the fit by pupil
 intensity. The distinction matters for pupils with nonuniform transmission.
 
 The modal correction and detector transform use float64. With
-`precision="float32"`, the atmospheric exponential for each pupil pair
+`precision=Precision.F32`, the atmospheric exponential for each pupil pair
 uses float32 on the selected backend. See [Sampling Uncertainty](#sampling-uncertainty)
 for the joint HO and LO covariance calculation.
 

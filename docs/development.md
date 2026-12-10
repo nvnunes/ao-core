@@ -185,67 +185,254 @@ revision. The filenames stay the same.
 
 ## Backend Dispatch
 
-### Orchestrate the Calculation
+Use `dispatch()` when a calculation has multiple implementations. This
+includes hardware-specific methods and CPU optimizations that make the
+calculation harder to trace to the mathematical model. Keep the
+calculation sequence visible in the caller and dispatch the specific
+operation that varies.
 
-Keep the sequence of calculations visible in the CPU orchestrator. Call
-CPU-only steps directly. Use `dispatch()` for a step with multiple backend
-methods. Pass state as ordinary arguments and results and let the workflow
-manage reuse and lifetime.
+Register the readable float64 reference as `(Backend.SIMPLE, Precision.F64)`.
+If it also meets the CPU performance needs, register the same callable
+for `(Backend.CPU, Precision.F64)`. Keep a separate optimized implementation only
+when it is measurably faster and meets the equivalence tolerances.
 
-### Call the Dispatcher
+### Call the dispatcher
 
-Pass the backend, resolved precision, and method mapping positionally.
-This example prepares metric weights on CPU and dispatches the covariance
-calculation.
+Resolve the requested backend and precision once at the public execution
+entry point, such as `run()` or `predict()`. Apply defaults there and pass
+the pair explicitly to each operation. Model branches such as source
+rotation determine which work runs. Handle workload-specific backend
+requirements at the operation they affect.
+
+Call `dispatch()` directly where the operation runs. Keep the operation
+name, inline method mapping, fallback overrides, and equivalence
+declaration visible in the call.
+
+A dispatch selects one callable from a method mapping keyed by backend
+and precision. Prefer `Backend` and `Precision` members in Python code,
+including method maps, fallbacks, and equivalence tests. Existing strings
+such as `"cpu"` and `"float64"` remain valid inputs. If a requested accelerator
+is unavailable or has no method for that precision, dispatch uses CPU at
+the requested precision by default.
+
+Use `fastest_backend()` to select from CUDA, MPS, and CPU in that order.
+Pass the backends your calculation implements, for example
+`fastest_backend((Backend.MPS, Backend.CPU))` for a calculation with no CUDA method.
+The selector uses the same availability checks as `dispatch()`.
+
+This weighted sum dispatches between two CPU implementations. The direct
+sum is the readable reference and the optimized sum is the production
+method.
 
 ```python
-from ao_core.models._dispatch import dispatch
+from ao_core.dispatch import Backend, Equivalence, Precision, dispatch
 
-weights = prepare_metric_weights(pupil)
-methods = {
-    ("cpu", "float64"): metric_covariance_cpu,
-    ("cpu", "float32"): metric_covariance_cpu,
-    ("mps", "float32"): metric_covariance_mps,
-}
-result = dispatch(backend, precision, methods, covariance, weights=weights)
+result = dispatch(
+    "weighted_sum",
+    backend,
+    precision,
+    {
+        (Backend.SIMPLE, Precision.F64): weighted_sum_direct,
+        (Backend.CPU, Precision.F64): weighted_sum_optimized,
+    },
+    weights,
+    values,
+    equivalence=Equivalence(
+        summarize=float,
+        rtol={(Backend.CPU, Precision.F64): 1e-12},
+    ),
+)
 ```
 
-Each dispatched calculation provides a CPU method for every precision it
-supports. Accelerator methods are optional for each pair. Dispatch uses
-the requested pair when its method and backend are available. Otherwise
-it uses CPU at the same precision.
+Use `functools.partial` when a method needs an extra argument. Here the
+bound CPU method already receives `distribution` as `self`. Binding
+`distribution` to the standalone MPS function lets dispatch pass
+`side` and `pixel_scale` to either callable.
 
-Dispatch discards any `precision` in the forwarded keyword arguments.
-It passes the positional precision as a keyword only to a method that
-explicitly declares a keyword-capable `precision` parameter. A shared CPU
-method can declare `*, precision`. A method with a fixed precision can omit
-it. Dispatch forwards the remaining arguments and returns the method's
-result directly.
+```python
+from functools import partial
 
-### Test Backend Methods and Dispatch
+from ao_core.dispatch import Backend, Precision, dispatch
 
-- **Numerical agreement.** Keep parity tests with the calculation they
-  compare. Call the CPU and accelerator methods directly at the
-  smallest practical calculation boundary. Parametrize meaningful cases.
-  Share prepared inputs, numerical settings, precision, and any sampled
-  draws. Check output shape, units where applicable, and values with
-  calculation-specific tolerances. Use an absolute tolerance where values
-  can approach zero. Compare scientific outputs across precisions separately.
-  The pupil metric covariance example compares the quadratic contraction
-  at float32 and checks the Sobol remainder with identical draws. See
-  `tests/parity/test_sampling.py`.
+result = dispatch(
+    "centroid_noise_otf",
+    backend,
+    precision,
+    {
+        (Backend.CPU, Precision.F32): distribution.noise_otf,
+        (Backend.CPU, Precision.F64): distribution.noise_otf,
+        (Backend.MPS, Precision.F32): partial(fourier_noise_otf_mps, distribution),
+    },
+    side=side,
+    pixel_scale=pixel_scale,
+)
+```
+
+Use `fallbacks={Backend.SIMPLE: Backend.CPU}` to allow another route at the same
+precision. An exact pair such as
+`fallbacks={(Backend.MPS, Precision.F32): (Backend.CPU, Precision.F64)}` can specify the
+destination precision and takes precedence over a backend-wide rule.
+Use `fallbacks={Backend.MPS: None}` to require an available MPS method when
+MPS is requested. Dispatch tries one fallback and raises `KeyError` if
+neither pair can run.
+
+Dispatch forwards the selected precision to methods that accept it as
+a keyword. It forwards ordinary arguments and returns the method's result.
+
+### Run equivalence checks
+
+Compare results at the lowest level possible. A single `dispatch()` call
+is the smallest unit of comparison. Move the comparison outward only as
+far as needed to reach a comparable result.
+
+The calculation declares what to compare through its `equivalence=`
+argument. The test opens an `EquivalenceContext` and runs the same
+request through the normal model API once for the reference and once
+for each alternate pair. Use `Backend.SIMPLE` at float64 for the readable
+reference when the model exposes it.
+
+In this example, the application's `predict()` calls the `weighted_sum`
+dispatch above. The dispatch already declares its comparison. The test
+can check that the named operation passed after the predictions run.
+
+```python
+from ao_core.dispatch import Backend, EquivalenceContext, Precision
+
+with EquivalenceContext(
+    reference=(Backend.SIMPLE, Precision.F64),
+    alternates=[(Backend.CPU, Precision.F64)],
+) as context:
+    for backend, precision in context.runs():
+        model.predict(request, backend=backend, precision=precision)
+
+    context.check(expected_passes=("weighted_sum",))
+```
+
+Use `context.check()` to verify equivalence and coverage for the work that
+ran. `expected_passes` also requires a direct pass for each named
+comparison in every alternate run. When inspecting results explicitly,
+write a separate `in` assertion for each required name.
+
+Use `expected_fallbacks` for a dispatch that intentionally selects a
+different pair. Key the mapping by the dispatch name and the requested
+alternate pair. The value is the backend and precision that must run.
+This expectation replaces a direct pass for that dispatch in that run.
+Declare fallbacks for the alternates included in the test.
+
+```python
+context.check(
+    expected_passes=("prepare_profile", "render_profile"),
+    expected_fallbacks={
+        ("prepare_profile", (Backend.MPS, Precision.F32)): (Backend.CPU, Precision.F64),
+    },
+)
+```
+
+An expected fallback verifies which implementation ran. Include a CPU
+alternate to compare that implementation numerically. Use
+`context.report()` to display the underlying comparison outcomes.
+
+### Declare compared results
+
+Give a dispatch an optional `equivalence=` declaration. Key tolerance
+mappings by the alternate backend and precision pairs. For a
+`Backend.SIMPLE` float64 reference compared with CPU float64 and MPS
+float32, the mapping has entries for the CPU and MPS pairs.
+
+```python
+{
+    (Backend.CPU, Precision.F64): 1e-12,
+    (Backend.MPS, Precision.F32): 1e-5,
+}
+```
+
+Each summary function returns one compact object that the test can keep
+after the model reuses its buffers. Use a scalar to apply one tolerance
+to all summaries, or a sequence to assign a tolerance per summary. Use
+either form on its own when it applies to every alternate. The default
+comparator checks finite numeric values against
+`atol + rtol * abs(reference)` and compares integer summaries exactly
+when both tolerances are zero. A custom
+`compare(actual, reference, *, rtol, atol)` returns `None` for equivalent
+summaries or a description of the difference.
+
+### Compare a result across operations
+
+Use `equivalence_scope()` in the model implementation to cover dispatches
+whose results cannot be compared directly. For example, CPU and MPS
+methods may return different intermediate objects that an orchestrator
+uses to produce the same local quantity. Enclose the smallest sequence
+that produces that quantity. Record it with `scope.result()` as soon as
+it is available, then exit the scope. Use compact summaries and
+tolerances suited to the result. The test still opens
+`EquivalenceContext` and uses the normal model API.
+
+```python
+from ao_core.dispatch import Backend, Equivalence, Precision, dispatch, equivalence_scope
+
+with equivalence_scope("pupil_coherence", key=science_point) as coherence_scope:
+    prepared = dispatch(
+        "prepare_pupil_coherence",
+        backend,
+        precision,
+        {
+            (Backend.SIMPLE, Precision.F64): prepare_pupil_cpu,
+            (Backend.CPU, Precision.F64): prepare_pupil_cpu,
+            (Backend.MPS, Precision.F32): prepare_pupil_mps,
+        },
+        science_point,
+        inputs,
+        equivalence=Equivalence(skip="Backends return different intermediate objects"),
+    )
+    lags = compute_coherence_lags(prepared)
+    coherence_scope.result(
+        lags,
+        equivalence=Equivalence(
+            summarize=(rms, peak),
+            rtol={(Backend.CPU, Precision.F64): 1e-12, (Backend.MPS, Precision.F32): 1e-5},
+        ),
+    )
+```
+
+Scopes can nest. The test matches repeated results by enclosing scope
+path and occurrence. Use a stable key such as a science point when
+siblings can execute in different orders.
+
+Dispatches are recorded while the equivalence context is active where
+they execute. To record dispatches in a thread pool, propagate the
+context to the worker. Compare results from separate processes in
+an enclosing scope in the calling process. Use
+`Equivalence(skip="reason")` when backends produce different coordination
+objects. A comparison of an enclosing scope covers that dispatch, even
+when the enclosing comparison fails. A dispatch with neither a direct
+comparison nor a compared enclosing scope is reported as uncovered.
+`context.check()` fails when any comparison fails or work is uncovered.
+
+A `covered` dispatch can have used a fallback or appeared in only one
+run. To require a particular implementation, check the recorded
+`reference_backend` and `alternate_backend` for the dispatch in each
+alternate run. An accelerator test can also disable fallback for the
+dispatch under test.
+
+Use a separate workflow test when final model outputs have their own
+acceptance criteria. A passing final output establishes agreement at the
+workflow level. Require the named dispatches to pass when the test is
+intended to verify their implementations.
+
+These runs share the original request. Upstream differences can affect
+intermediate inputs. A focused test with identical prepared inputs can
+help isolate a discrepancy when needed.
+
+### Organize dispatch tests
+
+- **Model equivalence.** Put tests of the normal model entry point in
+  `tests/dispatch/test_<area>.py`, such as `tests/dispatch/test_ho.py`.
+  If a test requires a specific backend, check the recorded backend or
+  disable fallback for the dispatch under test.
 - **Dispatch behavior.** Put shared dispatcher tests in
   `tests/dispatch/test_contract.py`. Use small stand-in methods to verify
-  which callable runs and what arguments it receives. Check that an unavailable
-  accelerator falls back to CPU at the same precision. Check precision
-  forwarding for a method that declares it and one that omits it. Include
-  a conflicting `precision` keyword to verify the positional value wins.
-- **Workflow wiring.** Put dispatch wiring tests in
-  `tests/dispatch/test_<area>.py`, for example `tests/dispatch/test_ho.py`.
-  Exercise the normal model entry point and verify that it reaches the
-  intended method. The pupil metric dispatch tests observe the Metal
-  calls and exercise CPU fallback. See
-  `tests/dispatch/test_pupil_metric_dispatch.py`.
+  which callable runs and what arguments it receives. Verify that
+  unavailable accelerators fall back to CPU at the same precision.
 
 Run the standard project checks in [Testing](testing.md), including the
 slow dispatch tests when checking a backend that supports them.

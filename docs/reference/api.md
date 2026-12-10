@@ -7,6 +7,20 @@ See the [PSF measurement reference](stats.md) for the `ao_core.stats` API.
       members:
         - __version__
 
+::: ao_core.dispatch
+    options:
+      members:
+        - Backend
+        - Precision
+        - dispatch
+        - fastest_backend
+        - Equivalence
+        - EquivalenceContext
+        - EquivalenceResult
+        - compare_arrays
+        - equivalence_scope
+        - format_equivalence_report
+
 ::: ao_core.io
     options:
       members:

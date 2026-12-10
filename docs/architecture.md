@@ -7,6 +7,10 @@ module defines the result-file format and reads and writes its datasets.
 Producers calculate their outputs, define additional fields and manage batch
 execution and resumption.
 
+`ao_core.dispatch` checks device availability and selects a callable by
+backend and precision. Callers supply the implementations, can override
+fallbacks, and own the calculation sequence.
+
 `ao_core.photometry` defines unit-aware NGS magnitude and WFS photon
 conversions. The caller supplies the calibration and applies any
 instrument-specific rounding. See the [photometry guide](photometry.md).

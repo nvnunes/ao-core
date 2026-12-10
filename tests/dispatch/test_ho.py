@@ -9,7 +9,12 @@ import pytest
 import test_ho_psf as ho_cases
 from astropy import units as u
 
-from ao_core.models import _dispatch
+from ao_core.dispatch import (
+    Backend,
+    EquivalenceContext,
+    Precision,
+    dispatch,
+)
 from ao_core.models.ho import HoPsfModel, HoPsfRequest, _model
 from ao_core.models.ho._components import _PreparedPhaseFit
 
@@ -19,11 +24,11 @@ corrected_config = ho_cases.corrected_config
 
 def test_requested_mps_field_falls_back_before_device_allocation(corrected_config, monkeypatch):
     request = HoPsfRequest(config=corrected_config)
-    expected = HoPsfModel(precision="float32").predict(request)
+    expected = HoPsfModel(precision=Precision.F32).predict(request)
     # Keep constructor validation separate from operation dispatch.
     monkeypatch.setattr(_model, "require_mps", lambda: None)
-    model = HoPsfModel(backend="mps", precision="float32")
-    monkeypatch.setattr(_dispatch, "_backend_available", lambda backend: backend == "cpu")
+    model = HoPsfModel(backend=Backend.MPS, precision=Precision.F32)
+    monkeypatch.setattr("ao_core.dispatch._backend_available", lambda backend: backend != Backend.MPS)
     with patch.object(model, "_mps_workspace", side_effect=AssertionError("allocated on fallback")):
         actual = model.predict(request)
     np.testing.assert_array_equal(actual.psfs, expected.psfs)
@@ -34,7 +39,7 @@ def test_cpu_field_fits_several_groups_with_one_bound_fitter(corrected_config, m
     directions = [[0, 0], [12, 3], [-24, 8]] * u.arcsec
     sources = replace(corrected_config.science_sources, directions=directions)
     request = HoPsfRequest(config=replace(corrected_config, science_sources=sources))
-    model = HoPsfModel(backend="cpu", precision="float64")
+    model = HoPsfModel(backend=Backend.CPU, precision=Precision.F64)
     bind = _PreparedPhaseFit._bind_directional_fit
 
     def bind_standard(reconstructor, shape):
@@ -66,6 +71,31 @@ def test_cpu_field_fits_several_groups_with_one_bound_fitter(corrected_config, m
     assert actual.full_flux == expected.full_flux
 
 
+def test_equivalence_context_runs_normal_ho_predictions(corrected_config):
+    request = HoPsfRequest(config=corrected_config)
+    with EquivalenceContext(
+        reference=(Backend.CPU, Precision.F64),
+        alternates=[(Backend.CPU, Precision.F32)],
+    ) as context:
+        for backend, precision in context.runs():
+            model = HoPsfModel(backend=backend, precision=precision)
+            model.predict(request)
+
+        context.check(expected_passes=("field_phase_command_covariance", "pupil_coherence"))
+
+    for alternate in context.alternates:
+        covered = {
+            result.name
+            for result in context.results
+            if result.status == "covered"
+            and result.alternate == alternate
+            and result.reference_backend == context.reference
+            and result.alternate_backend == alternate
+        }
+        assert "ho_field_covariances" in covered
+        assert "ho_pupil_coherence_lags" in covered
+
+
 @pytest.mark.slow_dispatch
 @pytest.mark.parametrize("lgs_count", [1, 4, 6])
 def test_mps_field_dispatch_runs_queries_contraction_and_coherence(
@@ -80,7 +110,7 @@ def test_mps_field_dispatch_runs_queries_contraction_and_coherence(
         guides = replace(corrected_config.high_order_sources, directions=ring)
         corrected_config = replace(corrected_config, high_order_sources=guides)
     request = HoPsfRequest(config=corrected_config)
-    reference = HoPsfModel(precision="float32").predict(request)
+    reference = HoPsfModel(precision=Precision.F32).predict(request)
     calls = []
     errors = []
     bind = _PreparedPhaseFit._bind_directional_fit
@@ -99,13 +129,15 @@ def test_mps_field_dispatch_runs_queries_contraction_and_coherence(
 
     monkeypatch.setattr(_PreparedPhaseFit, "_bind_directional_fit", bind_fit)
 
-    def track(backend, precision, methods, /, *args):
-        method = methods[(backend, precision)]
+    def track(name, backend, precision, methods, /, *args, **kwargs):
+        method = methods[backend, precision]
         calls.append(getattr(method, "func", method).__name__)
-        return _dispatch.dispatch(backend, precision, methods, *args)
+        # Require the Metal implementation in this test of Metal execution.
+        kwargs["fallbacks"] = {Backend.MPS: None}
+        return dispatch(name, backend, precision, methods, *args, **kwargs)
 
     monkeypatch.setattr(_model, "dispatch", track)
-    prediction = HoPsfModel(backend="mps", precision="float32").predict(request)
+    prediction = HoPsfModel(backend=Backend.MPS, precision=Precision.F32).predict(request)
     assert calls == ["_mps_field_covariances"] + ["_mps_coherence_lags"] * len(prediction.positions)
     assert prediction.full_flux == reference.full_flux
     error = abs(reference.psfs - prediction.psfs).sum(axis=(1, 2)) / reference.full_flux

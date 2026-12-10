@@ -5,6 +5,8 @@ from itertools import chain
 
 import numpy as np
 
+from ao_core.dispatch import Backend, Precision, dispatch
+
 from ._all_order import (
     SOBOL_POWER,
     SOBOL_REPLICATES,
@@ -13,7 +15,6 @@ from ._all_order import (
     quadratic_covariance,
     quadratic_response,
 )
-from ._dispatch import dispatch
 
 
 def _prepare_cpu_remainder(quadrature, reuse_draws):
@@ -71,15 +72,21 @@ def pupil_metric_lags(indices, pupil_lags, kernels, coherence, *, device):
     weights = coherence[None] * kernels
     zero = next(pupil_lags)
     first, second = quadratic_response(weights)
-    precision = "float32" if device == "mps" else zero.dtype.name
-    methods = {
-        ("cpu", "float32"): _prepare_cpu_metric_covariance,
-        ("cpu", "float64"): _prepare_cpu_metric_covariance,
-        ("mps", "float32"): partial(_prepare_mps_metric_covariance, weights=weights),
-    }
+    precision = Precision.F32 if device == Backend.MPS else Precision(zero.dtype.name)
     quadrature = RemainderQuadrature(zero[None], weights[None])
     quadratic, remainder = dispatch(
-        device, precision, methods, first, second, quadrature, len(indices) > 1,
+        "prepare_pupil_metric_covariance",
+        device,
+        precision,
+        {
+            (Backend.CPU, Precision.F32): _prepare_cpu_metric_covariance,
+            (Backend.CPU, Precision.F64): _prepare_cpu_metric_covariance,
+            (Backend.MPS, Precision.F32): partial(_prepare_mps_metric_covariance, weights=weights),
+        },
+        first,
+        second,
+        quadrature,
+        len(indices) > 1,
     )
     del first, second
 

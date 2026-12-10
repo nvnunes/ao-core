@@ -11,6 +11,8 @@ from astropy import units as u
 from scipy.fft import fft2, fftshift
 from scipy.stats import poisson
 
+from ao_core.dispatch import Precision
+
 from ._centroid import (
     DirectCentroid,
     PixelSpot,
@@ -199,7 +201,7 @@ def optical_mean(pupil, covariance, derivative_modes=(), *, derivative_workers=1
     """
     return _optical_mean(
         pupil, covariance, derivative_modes,
-        derivative_workers=derivative_workers, precision="float64",
+        derivative_workers=derivative_workers, precision=Precision.F64,
     )
 
 
@@ -217,7 +219,7 @@ class _CpuSensorPropagation:
 
 
 def _optical_mean(pupil, covariance, derivative_modes, *, derivative_workers, precision):
-    single = precision == "float32"
+    single = precision == Precision.F32
     mask = pupil.amplitude > 0
     y, x = np.nonzero(mask)
     size = pupil.optical_size

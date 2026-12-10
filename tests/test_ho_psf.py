@@ -6,7 +6,9 @@ import pytest
 from astropy import units as u
 from astropy.io import fits
 
+from ao_core.dispatch import Backend, Precision
 from ao_core.models._cache_keys import CacheKeys
+from ao_core.models.cache import _cache_key
 from ao_core.models.config import (
     AtmosphereConfig,
     DeformableMirrorConfig,
@@ -86,26 +88,37 @@ def test_model_precision_selection(monkeypatch):
     assert HoPsfModel(model="reduced").model == "reduced"
     with pytest.raises(ValueError, match="model must be"):
         HoPsfModel(model="other")
-    assert default.backend == "cpu"
-    assert default.precision == "float64"
-    assert HoPsfModel(backend="cpu", precision="float32").precision == "float32"
+    assert default.backend == Backend.CPU
+    assert HoPsfModel(backend="cpu").backend == Backend.CPU
+    assert default.precision is Precision.F64
+    assert HoPsfModel(precision="float32").precision is Precision.F32
+    assert HoPsfModel(backend=Backend.CPU, precision=Precision.F32).precision == Precision.F32
     with pytest.raises(AttributeError):
-        default.backend = "mps"
+        default.backend = Backend.MPS
     with pytest.raises(AttributeError):
         default.precision = "float16"
     with pytest.raises(ValueError, match="backend must be"):
-        HoPsfModel(backend="cuda")
+        HoPsfModel(backend=Backend.CUDA)
     with pytest.raises(ValueError, match="precision must be"):
         HoPsfModel(precision="float16")
     with pytest.raises(ValueError, match="requires precision='float32'"):
-        HoPsfModel(backend="mps", precision="float64")
+        HoPsfModel(backend=Backend.MPS, precision=Precision.F64)
 
     def unavailable():
         raise RuntimeError("Metal execution unavailable")
 
     monkeypatch.setattr(_model, "require_mps", unavailable)
     with pytest.raises(RuntimeError, match="Metal execution unavailable"):
-        HoPsfModel(backend="mps")
+        HoPsfModel(backend=Backend.MPS)
+
+
+def test_precision_enum_preserves_science_cache_fingerprint(config):
+    enum_keys = CacheKeys(config._cache_keys, "full", Precision.F64)
+    string_keys = CacheKeys(config._cache_keys, "full", "float64")
+
+    assert _cache_key(enum_keys.science_optics(wavelength=1.65e-6)) == _cache_key(
+        string_keys.science_optics(wavelength=1.65e-6)
+    )
 
 
 @pytest.fixture
@@ -150,14 +163,14 @@ def corrected_config(config):
 
 @pytest.mark.parametrize(
     ("seed_backend", "read_backend", "precision"),
-    [("cpu", "cpu", "float64"), ("cpu", "mps", "float32"), ("mps", "cpu", "float32")],
+    [(Backend.CPU, Backend.CPU, Precision.F64), (Backend.CPU, Backend.MPS, Precision.F32), (Backend.MPS, Backend.CPU, Precision.F32)],
 )
 def test_full_optics_seeded_by_prediction_are_reused_at_another_point(
     corrected_config, tmp_path, monkeypatch, request, seed_backend, read_backend, precision,
 ):
     from ao_core.models import DiskCache, DiskCachePath
 
-    if "mps" in (seed_backend, read_backend):
+    if Backend.MPS in (seed_backend, read_backend):
         request.getfixturevalue("mps_device")
 
     persistent = DiskCachePath(path=tmp_path / "persistent", max_disk_bytes=500_000_000, retention="warmup")
@@ -188,7 +201,7 @@ def test_full_optics_seeded_by_prediction_are_reused_at_another_point(
     reader = HoPsfModel(backend=read_backend, precision=precision, cache=cache)
     actual = reader.predict(prediction_request)
     assert actual.full_flux == expected.full_flux
-    if read_backend == "mps":
+    if read_backend == Backend.MPS:
         np.testing.assert_allclose(
             actual.psfs, expected.psfs, rtol=0, atol=1e-8 * expected.full_flux,
         )
@@ -238,7 +251,7 @@ def test_calculated_ho_cache_renders_only_missing_points(corrected_config, monke
     cache = DiskCache(paths=(readonly, working))
     result = HoPsfModel(cache=cache).predict(next_request)
     HoPsfModel(cache=cache).predict(other_wave)
-    HoPsfModel(cache=cache, precision="float32").predict(first_request)
+    HoPsfModel(cache=cache, precision=Precision.F32).predict(first_request)
     assert rendered == [
         points[[0, 1]].value.tolist(),
         points[[2, 3]].value.tolist(),
@@ -390,17 +403,17 @@ def test_lo_geometry_reuses_optics_across_guide_measurement_settings(
     request = LoBlurRequest(config=config, settings=settings)
     persistent = DiskCachePath(path=tmp_path / "warmed", retention="warmup", max_disk_bytes=500_000_000)
     seed = DiskCache(paths=(persistent,), max_bytes=0)
-    expected = LoBlurModel(model="reduced", precision="float32", cache=seed).predict(request)
+    expected = LoBlurModel(model="reduced", precision=Precision.F32, cache=seed).predict(request)
     readonly = replace(persistent, retention="readonly", max_disk_bytes=None)
     cache = DiskCache(paths=(readonly,))
-    keys = CacheKeys(config._cache_keys, "reduced", "float32")
+    keys = CacheKeys(config._cache_keys, "reduced", Precision.F32)
     geometry = _analytical.prepare_analytical_geometry(config, cache, keys)
 
     changed_detector = replace(config.low_order_detector, read_noise=2 * u.electron, threshold=1 * u.electron)
     changed_pupil = replace(config.pupil, static_opd=np.eye(len(config.pupil.amplitude)) * u.nm)
     changed_mirrors = (config.mirrors[0], replace(config.mirrors[1], pitch=0.9 * u.m))
     changed = replace(config, pupil=changed_pupil, mirrors=changed_mirrors)
-    changed_keys = CacheKeys(changed._cache_keys, "reduced", "float32")
+    changed_keys = CacheKeys(changed._cache_keys, "reduced", Precision.F32)
     assert _analytical.prepare_analytical_geometry(changed, cache, changed_keys) is geometry
     assert config._cache_keys.ho_control == changed._cache_keys.ho_control
 
@@ -409,7 +422,7 @@ def test_lo_geometry_reuses_optics_across_guide_measurement_settings(
 
     with monkeypatch.context() as patches:
         patches.setattr(_analytical, "_solve_guides", unexpected_solve)
-        warm = LoBlurModel(model="reduced", backend="mps", precision="float32", cache=cache).predict(request)
+        warm = LoBlurModel(model="reduced", backend=Backend.MPS, precision=Precision.F32, cache=cache).predict(request)
     np.testing.assert_array_equal(warm.residual_covariance.total, expected.residual_covariance.total)
 
     changed_wfs = replace(config, low_order_detector=changed_detector)
@@ -422,14 +435,14 @@ def test_lo_geometry_reuses_optics_across_guide_measurement_settings(
         config=changed_wfs,
         settings=replace(settings, one_ngs_displacements=(0, 10, 20)),
     )
-    changed_result = LoBlurModel(model="reduced", precision="float32", cache=cache).predict(changed_request)
-    cold = LoBlurModel(model="reduced", precision="float32").predict(changed_request)
+    changed_result = LoBlurModel(model="reduced", precision=Precision.F32, cache=cache).predict(changed_request)
+    cold = LoBlurModel(model="reduced", precision=Precision.F32).predict(changed_request)
     np.testing.assert_array_equal(changed_result.residual_covariance.total, cold.residual_covariance.total)
     assert not np.array_equal(expected.residual_covariance.command_noise, cold.residual_covariance.command_noise)
 
 
 def test_request_axis_precision_in_cache_keys(corrected_config):
-    keys = CacheKeys(corrected_config._cache_keys, "full", "float64")
+    keys = CacheKeys(corrected_config._cache_keys, "full", Precision.F64)
     wavelength = 2.179e-6
     nearby_wavelength = np.nextafter(wavelength, np.inf)
     assert keys.science_optics(wavelength=wavelength) == keys.science_optics(wavelength=nearby_wavelength)
@@ -516,7 +529,7 @@ def test_residual_coma_cache_uses_the_fitted_loop(calculated_guide_config, monke
 
     assert config._cache_keys.lo_loop(nominal) == config._cache_keys.lo_loop()
 
-    def prepare(config, controller, precision="float64"):
+    def prepare(config, controller, precision=Precision.F64):
         keys = CacheKeys(config._cache_keys, "full", precision)
         key = keys.residual_coma(controller=controller)
         return _analytical.prepare_residual_coma(config, controller, None, cache, key)
@@ -527,7 +540,7 @@ def test_residual_coma_cache_uses_the_fitted_loop(calculated_guide_config, monke
     revised = replace(config, low_order_loop=replace(loop, gain=0.375 * u.one))
     assert prepare(revised, replace(fitted)) is fitted
     single_precision = replace(fitted, dtype=np.float32)
-    assert prepare(config, single_precision, precision="float32") is fitted
+    assert prepare(config, single_precision, precision=Precision.F32) is fitted
 
 
 def test_guide_cache_reuses_interpolated_spots_across_ho_models(
@@ -621,16 +634,16 @@ def test_modal_cache_keys_use_the_effective_grid_for_each_calculation(calculated
     reduced_change = replace(config, sampling_uncertainty_model=replace(settings, reduced_zernike_radial_order=7))
     side, period, metadata = HoPsfModel._science_layout(config)
     wave = metadata.wavelength.to_value(u.m)
-    keys32 = CacheKeys(config._cache_keys, "reduced", "float32")
+    keys32 = CacheKeys(config._cache_keys, "reduced", Precision.F32)
     persistent = DiskCachePath(path=tmp_path / "warmed", retention="warmup", max_disk_bytes=500_000_000)
-    seed = HoPsfModel(model="reduced", precision="float32", cache=DiskCache(paths=(persistent,), max_bytes=0))
+    seed = HoPsfModel(model="reduced", precision=Precision.F32, cache=DiskCache(paths=(persistent,), max_bytes=0))
     seed._prepare_reduced(config, period, wave, side, keys32)
     readonly = replace(persistent, retention="readonly", max_disk_bytes=None)
     cache = DiskCache(paths=(readonly,))
-    cpu32 = HoPsfModel(model="reduced", precision="float32", cache=cache)
-    cpu64 = HoPsfModel(model="reduced", precision="float64", cache=cache)
-    keys64 = CacheKeys(full_change._cache_keys, "reduced", "float64")
-    changed_keys = CacheKeys(reduced_change._cache_keys, "reduced", "float32")
+    cpu32 = HoPsfModel(model="reduced", precision=Precision.F32, cache=cache)
+    cpu64 = HoPsfModel(model="reduced", precision=Precision.F64, cache=cache)
+    keys64 = CacheKeys(full_change._cache_keys, "reduced", Precision.F64)
+    changed_keys = CacheKeys(reduced_change._cache_keys, "reduced", Precision.F32)
     reduced = cpu32._prepare_reduced(config, period, wave, side, keys32)
     assert cpu64._prepare_reduced(full_change, period, wave, side, keys64) is reduced
     assert cpu32._prepare_reduced(reduced_change, period, wave, side, changed_keys) is not reduced
@@ -822,7 +835,7 @@ def test_guide_psfs_reuse_normalized_cache_pixels(corrected_config, monkeypatch,
 
     config = corrected_config
     points = tuple(map(tuple, config.science_sources.directions.to_value(u.arcsec)))
-    keys = CacheKeys(config._cache_keys, "full", "float64")
+    keys = CacheKeys(config._cache_keys, "full", Precision.F64)
     path = DiskCachePath(path=tmp_path, retention="warmup", max_disk_bytes=1_000_000)
     writer = DiskCache(paths=(path,))
     renders = []
@@ -832,10 +845,10 @@ def test_guide_psfs_reuse_normalized_cache_pixels(corrected_config, monkeypatch,
         return np.full((len(points), 3, 3), 0.125), 2.0
 
     monkeypatch.setattr(HoPsfModel, "_render_images", render)
-    warmup = HoPsfModel._for_guides("full", "cpu", "float64", writer)
+    warmup = HoPsfModel._for_guides("full", Backend.CPU, Precision.F64, writer)
     seeded, _ = warmup._predict_guide_images(config, keys)
     reader = DiskCache(paths=(replace(path, retention="readonly", max_disk_bytes=None),))
-    model = HoPsfModel._for_guides("full", "cpu", "float64", reader)
+    model = HoPsfModel._for_guides("full", Backend.CPU, Precision.F64, reader)
     loaded, _ = model._predict_guide_images(config, keys)
     for point, expected, image in zip(points, seeded, loaded, strict=True):
         entry = ("warmup_only", ("ngs_ho_psf", *keys.ngs_ho_psf(ngs=point)))
@@ -1165,7 +1178,7 @@ def test_single_science_lookup_preserves_repeated_rows_and_float32_pixel_scale(
             full_flux=7.0,
         )
 
-    model = FullPsfModel(model="reduced", precision="float32")
+    model = FullPsfModel(model="reduced", precision=Precision.F32)
     result = model.predict(
         FullPsfRequest(config=config),
         inputs=FullPsfInputs(science_ho=science_lookup),
@@ -1277,11 +1290,11 @@ def test_reduced_prediction_with_and_without_directional_correction(
 @pytest.mark.parametrize(
     "route", ["probe", "float64_preflight", "optical_retry", "float64_failure"]
 )
-@pytest.mark.parametrize("backend", ["cpu", "mps"])
+@pytest.mark.parametrize("backend", [Backend.CPU, Backend.MPS])
 def test_mixed_precision_corrected_prediction(
     corrected_config, monkeypatch, request, route, backend
 ):
-    if backend == "mps":
+    if backend == Backend.MPS:
         request.getfixturevalue("mps_device")
     prediction_request = HoPsfRequest(config=corrected_config)
     phase_pairs_need_float64 = _model.phase_pairs_need_float64
@@ -1311,7 +1324,7 @@ def test_mixed_precision_corrected_prediction(
         return cross
 
     def track_cross(self, *args, dtype):
-        if backend == "mps":
+        if backend == Backend.MPS:
             assert np.dtype(dtype) == np.float64
         return record_cross(field_cross(self, *args, dtype=dtype), dtype)
 
@@ -1324,13 +1337,13 @@ def test_mixed_precision_corrected_prediction(
 
     monkeypatch.setattr(_model.TwoStageCovariance, "field_cross", track_cross)
     monkeypatch.setattr(_optics, "coherence_lags", track_optics)
-    if backend == "mps":
+    if backend == Backend.MPS:
         integrate = _metal.MpsPupilOptics.coherence_lags
         query_type = _metal_queries.MpsScienceCommandQueries
         contract = query_type.phase_command_cross
 
         def track_metal_optics(self, *args):
-            optical_dtypes.append("float32")
+            optical_dtypes.append(Precision.F32)
             return integrate(self, *args)
 
         def track_metal_cross(self, *args):
@@ -1340,15 +1353,15 @@ def test_mixed_precision_corrected_prediction(
 
         monkeypatch.setattr(query_type, "phase_command_cross", track_metal_cross)
         monkeypatch.setattr(_metal.MpsPupilOptics, "coherence_lags", track_metal_optics)
-    model = HoPsfModel(backend=backend, precision="float32")
-    first_batch = 2 if backend == "mps" else 3
+    model = HoPsfModel(backend=backend, precision=Precision.F32)
+    first_batch = 2 if backend == Backend.MPS else 3
     if route == "float64_failure":
         with pytest.raises(
             _optics.InvalidCovarianceOptics, match="nonfinite PSF intensity"
         ):
             model.predict(prediction_request)
-        assert optical_dtypes == ["float32", "float64"]
-        assert cross_calls == [("float32", first_batch), ("float64", 1)]
+        assert optical_dtypes == [Precision.F32, Precision.F64]
+        assert cross_calls == [(Precision.F32, first_batch), (Precision.F64, 1)]
         return
 
     mixed = model.predict(prediction_request)
@@ -1363,16 +1376,16 @@ def test_mixed_precision_corrected_prediction(
     assert np.all(relative_image_error[1:] > 0)
     assert len(probe_calls) == 3
     expected_dtypes = {
-        "probe": ["float32", "float32", "float32"],
-        "float64_preflight": ["float64", "float32", "float32"],
-        "optical_retry": ["float32", "float64", "float32", "float32"],
+        "probe": [Precision.F32, Precision.F32, Precision.F32],
+        "float64_preflight": [Precision.F64, Precision.F32, Precision.F32],
+        "optical_retry": [Precision.F32, Precision.F64, Precision.F32, Precision.F32],
     }
     assert optical_dtypes == expected_dtypes[route]
-    expected_cross_calls = [("float32", first_batch)]
+    expected_cross_calls = [(Precision.F32, first_batch)]
     if route != "probe":
-        expected_cross_calls.append(("float64", 1))
-    if backend == "mps":
-        expected_cross_calls.append(("float32", 1))
+        expected_cross_calls.append((Precision.F64, 1))
+    if backend == Backend.MPS:
+        expected_cross_calls.append((Precision.F32, 1))
     assert cross_calls == expected_cross_calls
 
 
@@ -1402,12 +1415,12 @@ def ho_components():
     )
 
 
-@pytest.mark.parametrize("backend", ["cpu", "mps"])
+@pytest.mark.parametrize("backend", [Backend.CPU, Backend.MPS])
 @pytest.mark.parametrize("two_stage", [False, True])
 def test_explicit_ho_components_match_defaults(
     corrected_config, ho_components, request, backend, two_stage
 ):
-    if backend == "mps":
+    if backend == Backend.MPS:
         request.getfixturevalue("mps_device")
     config = corrected_config
     if not two_stage:
@@ -1426,7 +1439,7 @@ def test_explicit_ho_components_match_defaults(
         abs(explicit.psfs - default.psfs).sum(axis=(1, 2)) / default.full_flux
     )
     # Metal combines pupil pairs with parallel atomic additions.
-    assert np.max(scaled_error) <= (2e-7 if backend == "mps" else 0)
+    assert np.max(scaled_error) <= (2e-7 if backend == Backend.MPS else 0)
 
 
 @pytest.mark.parametrize("weights", [None, [-1.0]])
@@ -1479,11 +1492,11 @@ def test_supplied_slope_matrix_layout_and_ownership(corrected_config, ho_compone
         HoPsfModel(components=calibrated).predict(request)
 
 
-@pytest.mark.parametrize("backend", ["cpu", "mps"])
+@pytest.mark.parametrize("backend", [Backend.CPU, Backend.MPS])
 def test_reconstructor_can_reuse_matrix_storage(
     corrected_config, ho_components, request, backend
 ):
-    if backend == "mps":
+    if backend == Backend.MPS:
         request.getfixturevalue("mps_device")
     prediction_request = HoPsfRequest(config=corrected_config)
     layout = HoPsfModel().command_layout(prediction_request, stage="common")
@@ -1525,7 +1538,7 @@ def test_reconstructor_can_reuse_matrix_storage(
     reference = predict(False)
     reused = predict(True)
     error = abs(reused.psfs - reference.psfs).sum(axis=(1, 2)) / reference.full_flux
-    assert np.max(error) <= (2e-7 if backend == "mps" else 0)
+    assert np.max(error) <= (2e-7 if backend == Backend.MPS else 0)
 
 
 def test_supplied_common_matrix_matches_direct_covariance_and_psf(
@@ -1686,14 +1699,14 @@ def test_supplied_common_matrix_matches_direct_covariance_and_psf(
     assert image_error < 2e-12
 
 
-@pytest.mark.parametrize("backend", ["cpu", "mps"])
+@pytest.mark.parametrize("backend", [Backend.CPU, Backend.MPS])
 def test_corrected_prediction_without_tilt_removal(corrected_config, request, backend):
-    if backend == "mps":
+    if backend == Backend.MPS:
         request.getfixturevalue("mps_device")
     config = replace(corrected_config, tilt_removal="none")
     prediction_request = HoPsfRequest(config=config)
     reference = HoPsfModel().predict(prediction_request)
-    prediction = HoPsfModel(backend=backend, precision="float32").predict(
+    prediction = HoPsfModel(backend=backend, precision=Precision.F32).predict(
         prediction_request
     )
     image_error = abs(prediction.psfs - reference.psfs).sum(axis=(1, 2))
@@ -1838,10 +1851,10 @@ def test_metal_residual_lags(
     monkeypatch.setattr(
         _metal_queries.MpsScienceCommandQueries, "_kernel_pair", check_kernel_budget
     )
-    model = HoPsfModel(backend="mps")
-    assert model.precision == "float32"
+    model = HoPsfModel(backend=Backend.MPS)
+    assert model.precision == Precision.F32
     request = HoPsfRequest(config=config)
-    cpu = HoPsfModel(precision="float32").predict(request)
+    cpu = HoPsfModel(precision=Precision.F32).predict(request)
     device = model.predict(request)
     assert device.full_flux == cpu.full_flux
     assert device.psfs.dtype == np.float64

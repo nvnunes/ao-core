@@ -11,7 +11,8 @@ from typing import TYPE_CHECKING, Literal
 import numpy as np
 from astropy import units as u
 
-from ._dispatch import dispatch
+from ao_core.dispatch import Backend, Precision, dispatch
+
 from ._exposure import whole_frame_counts
 from ._units import _PhysicalRecord, _quantity
 from .cache import RamCache
@@ -216,8 +217,8 @@ class FullPsfModel:
         self,
         *,
         model: Literal["full", "reduced"] = "full",
-        backend: Literal["cpu", "mps"] = "cpu",
-        precision: Literal["float64", "float32"] | None = None,
+        backend: str = Backend.CPU,
+        precision: str | None = None,
         cache: RamCache | None = None,
     ):
         """Select HO/LO modes, execution precision and an optional caller-owned cache."""
@@ -236,7 +237,7 @@ class FullPsfModel:
         return self._backend
 
     @property
-    def precision(self):
+    def precision(self) -> Precision:
         """Resolved contraction precision."""
         return self._precision
 
@@ -402,15 +403,16 @@ def _apply_centroid_error_blur(psfs, distribution, pixel_scale):
     _apply_centroid_error_otf(psfs, distribution.noiseless_covariance, pixel_scale, noise_otf)
 
 
-def _centroid_noise_otf(distribution, pixel_scale, side, *, backend="cpu", precision="float64"):
+def _centroid_noise_otf(distribution, pixel_scale, side, *, backend=Backend.CPU, precision=Precision.F64):
     if isinstance(distribution, FourierCentroidErrorDistribution):
         return dispatch(
+            "centroid_noise_otf",
             backend,
             precision,
             {
-                ("cpu", "float32"): distribution.noise_otf,
-                ("cpu", "float64"): distribution.noise_otf,
-                ("mps", "float32"): partial(fourier_noise_otf_mps, distribution),
+                (Backend.CPU, Precision.F32): distribution.noise_otf,
+                (Backend.CPU, Precision.F64): distribution.noise_otf,
+                (Backend.MPS, Precision.F32): partial(fourier_noise_otf_mps, distribution),
             },
             side=side,
             pixel_scale=pixel_scale,

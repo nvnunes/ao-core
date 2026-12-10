@@ -7,6 +7,8 @@ from functools import cached_property
 import numpy as np
 from astropy import units as u
 
+from ao_core.dispatch import Backend
+
 from ._all_order import (
     SOBOL_POWER,
     SOBOL_REPLICATES,
@@ -376,7 +378,7 @@ def prepare_explicit_optics(
     *,
     ngs_noise_covariance,
     restore_mean=True,
-    device="cpu",
+    device=Backend.CPU,
     sensing=None,
 ):
     """Prepare the historical explicit-grid optics and the matched lag calculation."""
@@ -452,7 +454,7 @@ def full_single_frame_on_grid(
     Both paths omit detector noise. The detector extent limits tolerated
     interpolation ringing to the wings outside the camera.
     """
-    if device not in ("cpu", "mps"):
+    if device not in (Backend.CPU, Backend.MPS):
         raise ValueError("device must be cpu or mps")
     settings = grid_settings
     frame_rate = config.high_order_loop.frame_rate.to_value(u.Hz)

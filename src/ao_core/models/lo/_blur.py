@@ -12,6 +12,8 @@ import numpy as np
 from astropy import units as u
 from numpy.typing import DTypeLike, NDArray
 
+from ao_core.dispatch import Backend, Precision
+
 from .._cache_keys import CacheKeys
 from .._units import _PhysicalRecord, _quantity, validate_float_dtype
 from ..cache import RamCache, _cache_key
@@ -155,8 +157,8 @@ class LoBlurModel:
     """
 
     model: Literal["full", "reduced"] = "full"
-    backend: Literal["cpu", "mps"] = "cpu"
-    precision: Literal["float64", "float32"] | None = None
+    backend: str = Backend.CPU
+    precision: str | None = None
     dtype: DTypeLike = None
     cache: RamCache | None = field(default=None, compare=False, repr=False)
 
@@ -165,17 +167,17 @@ class LoBlurModel:
             raise TypeError("cache must be a RamCache")
         if self.model not in ("full", "reduced"):
             raise ValueError("LO blur model must be 'full' or 'reduced'")
-        if self.backend not in ("cpu", "mps"):
+        if self.backend not in (Backend.CPU, Backend.MPS):
             raise ValueError("LO blur backend must be 'cpu' or 'mps'")
         explicit = self.dtype if self.precision is None else self.precision
         if explicit is None:
-            explicit = np.float32 if self.backend == "mps" else np.float64
+            explicit = np.float32 if self.backend == Backend.MPS else np.float64
         dtype = validate_float_dtype(explicit)
-        if self.backend == "mps" and dtype != np.dtype(np.float32):
+        if self.backend == Backend.MPS and dtype != np.dtype(np.float32):
             raise ValueError("LO blur backend='mps' requires precision='float32'")
         object.__setattr__(self, "dtype", dtype)
         if type(self) is LoBlurModel:
-            object.__setattr__(self, "precision", dtype.name)
+            object.__setattr__(self, "precision", Precision(dtype.name))
 
     def predict(self, request: LoBlurRequest) -> LoBlurModel.Result:
         """Predict analytical LO displacement at the configured science directions.

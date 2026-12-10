@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from astropy import units as u
 
-from ao_core.models import _dispatch
+from ao_core.dispatch import Backend, Precision
 from ao_core.models._full_psf import _centroid_noise_otf
 from ao_core.models.lo import (
     CentroidErrorFourierTable,
@@ -35,9 +35,9 @@ def distribution():
 
 
 def test_fourier_blur_cpu_fallback(distribution, monkeypatch):
-    monkeypatch.setattr(_dispatch, "_backend_available", lambda backend: backend == "cpu")
+    monkeypatch.setattr("ao_core.dispatch._backend_available", lambda backend: backend != Backend.MPS)
     expected = distribution.noise_otf(side=32, pixel_scale=4 * u.mas)
-    actual = _centroid_noise_otf(distribution, 4 * u.mas, 32, backend="mps", precision="float32")
+    actual = _centroid_noise_otf(distribution, 4 * u.mas, 32, backend=Backend.MPS, precision=Precision.F32)
     np.testing.assert_array_equal(actual, expected)
 
 
@@ -53,8 +53,8 @@ def test_fourier_blur_metal(distribution, side, monkeypatch):
         pytest.fail("The Fourier blur fell back to CPU")
 
     monkeypatch.setattr(FourierCentroidErrorDistribution, "noise_otf", reject_cpu)
-    actual = _centroid_noise_otf(distribution, 4 * u.mas, side, backend="mps", precision="float32")
+    actual = _centroid_noise_otf(distribution, 4 * u.mas, side, backend=Backend.MPS, precision=Precision.F32)
     np.testing.assert_allclose(actual, expected, atol=2e-6, rtol=0)
 
     with pytest.raises(ValueError, match="frequency query exceeds the table band"):
-        _centroid_noise_otf(distribution, 0.5 * u.mas, side, backend="mps", precision="float32")
+        _centroid_noise_otf(distribution, 0.5 * u.mas, side, backend=Backend.MPS, precision=Precision.F32)

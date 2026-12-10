@@ -184,12 +184,14 @@ class CacheKeys:
 
     keys: _ConfigurationKeys
     ho_mode: Literal["full", "reduced"]
-    precision: Literal["float32", "float64"]
+    precision: str
     ngs_ho_lookup: InitVar[object | None] = None
     fitted_lo_lookup: InitVar[object | None] = None
     zenith_angle: float | None = field(init=False, default=None)
 
     def __post_init__(self, ngs_ho_lookup, fitted_lo_lookup):
+        # Preserve existing fingerprints, which include the type of each key input.
+        object.__setattr__(self, "precision", str(self.precision))
         if ngs_ho_lookup is not None:
             interpolate_ngs_ho = getattr(ngs_ho_lookup, "cache_identity", None)
             if interpolate_ngs_ho is None:

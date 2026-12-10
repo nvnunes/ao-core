@@ -5,7 +5,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from ao_core.models import _dispatch, _metric_covariance
+from ao_core.dispatch import Backend
+from ao_core.models import _metric_covariance
 
 
 @pytest.fixture
@@ -32,13 +33,10 @@ def pupil_metric_case(monkeypatch):
 
 
 def test_pupil_metric_lags_falls_back_to_cpu_float32(pupil_metric_case, monkeypatch):
-    expected = pupil_metric_case("cpu")
+    expected = pupil_metric_case(Backend.CPU)
 
-    def unavailable(backend):
-        return backend == "cpu"
-
-    monkeypatch.setattr(_dispatch, "_backend_available", unavailable)
-    np.testing.assert_array_equal(pupil_metric_case("mps"), expected)
+    monkeypatch.setattr("ao_core.dispatch._backend_available", lambda backend: backend != Backend.MPS)
+    np.testing.assert_array_equal(pupil_metric_case(Backend.MPS), expected)
 
 
 @pytest.mark.slow_dispatch
@@ -69,10 +67,10 @@ def test_pupil_metric_lags_uses_mps(pupil_metric_case, monkeypatch, bad_metal_re
 
     monkeypatch.setattr(_metal_covariance.MpsQuadraticCovariance, "__call__", mps_quadratic)
     monkeypatch.setattr(_metal_covariance.MpsRemainderQuadrature, "__call__", evaluate_remainder)
-    cpu = pupil_metric_case("cpu")
-    mps = pupil_metric_case("mps")
-    assert quadratic_devices == ["mps"] * 3
-    assert remainders == ["mps"] * (1 if bad_metal_remainder else 2)
+    cpu = pupil_metric_case(Backend.CPU)
+    mps = pupil_metric_case(Backend.MPS)
+    assert quadratic_devices == [Backend.MPS] * 3
+    assert remainders == [Backend.MPS] * (1 if bad_metal_remainder else 2)
     np.testing.assert_allclose(mps, cpu, rtol=1e-5, atol=0)
 
 
@@ -90,7 +88,7 @@ def test_incompatible_sobol_layout_keeps_quadratic_on_mps(
         pytest.skip("Metal is unavailable")
     from ao_core.models import _metal_covariance
 
-    expected = pupil_metric_case("cpu")
+    expected = pupil_metric_case(Backend.CPU)
     quadrature_lags = []
     quadratic_devices = []
     quadrature = _metric_covariance.RemainderQuadrature.evaluate
@@ -112,6 +110,6 @@ def test_incompatible_sobol_layout_keeps_quadratic_on_mps(
     monkeypatch.setattr(_metal_covariance.MpsQuadraticCovariance, "__call__", mps_quadratic)
     monkeypatch.setattr(_metric_covariance.RemainderQuadrature, "evaluate", cpu_remainder)
 
-    np.testing.assert_allclose(pupil_metric_case("mps"), expected, rtol=1e-5, atol=0)
-    assert quadratic_devices == ["mps"] * 3
+    np.testing.assert_allclose(pupil_metric_case(Backend.MPS), expected, rtol=1e-5, atol=0)
+    assert quadratic_devices == [Backend.MPS] * 3
     assert len(quadrature_lags) == 3

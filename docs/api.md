@@ -8,6 +8,13 @@ from ao_core import __version__
 print(__version__)
 ```
 
+Use `from ao_core.dispatch import dispatch` to select an implementation
+by backend and precision. Prefer `Backend` and `Precision` members such
+as `Backend.CPU` and `Precision.F64` from the same module. Existing string
+values are also accepted. Use `fastest_backend()` to
+select an available backend from the set your calculation supports.
+See the [dispatch example](development.md#call-the-dispatcher).
+
 The [Python reference](reference/api.md) lists the installed exports. The
 [result I/O guide](io.md) explains how to use `ao_core.io`. The
 [photometry guide](photometry.md) explains how to use `ao_core.photometry`.

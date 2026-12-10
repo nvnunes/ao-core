@@ -10,7 +10,8 @@ import numpy as np
 from astropy import units as u
 from scipy.linalg import block_diag
 
-from ._dispatch import dispatch
+from ao_core.dispatch import Backend, Precision, dispatch
+
 from ._exposure import atmospheric_lags
 from ._reference_psf import MeanPsf
 from ._sampling_grid import SamplingSettings
@@ -135,14 +136,19 @@ def _prepare_sensing(
     )
     reference_wave = float(configuration.atmosphere.reference_wavelength.to_value(u.m))
     detector = configuration.low_order_detector
-    precision = "float32" if device == "mps" else "float64"
+    precision = Precision.F32 if device == Backend.MPS else Precision.F64
     cpu = partial(_CpuSensorPropagation, derivative_workers=sensor_workers)
-    methods = {
-        ("cpu", "float32"): cpu,
-        ("cpu", "float64"): cpu,
-        ("mps", "float32"): MpsSensorPropagation,
-    }
-    propagation = dispatch(device, precision, methods, optical)
+    propagation = dispatch(
+        "prepare_ngs_propagation",
+        device,
+        precision,
+        {
+            (Backend.CPU, Precision.F32): cpu,
+            (Backend.CPU, Precision.F64): cpu,
+            (Backend.MPS, Precision.F32): MpsSensorPropagation,
+        },
+        optical,
+    )
     conversion, _ = diffraction_calibration(
         optical, pixel, pitch, propagation=propagation
     )

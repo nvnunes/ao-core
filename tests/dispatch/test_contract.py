@@ -1,100 +1,154 @@
-"""Exercise dispatch with stand-in methods and device availability."""
+"""Verify method selection, availability, and explicit fallback rules."""
 
 import sys
+from types import SimpleNamespace
 
 import pytest
 
-from ao_core.models import _dispatch
-
-
-@pytest.mark.parametrize("precision", ["float32", "float64"])
-def test_cpu_uses_the_method_for_the_selected_precision(precision):
-    methods = {
-        ("cpu", "float32"): lambda: "float32",
-        ("cpu", "float64"): lambda: "float64",
-    }
-
-    assert _dispatch.dispatch("cpu", precision, methods) == precision
-
-
-def test_available_backend_receives_arguments_and_returns_its_result(monkeypatch):
-    value, expected_state, result = object(), object(), object()
-
-    def run_mps(argument, *, state, precision):
-        assert argument is value
-        assert state is expected_state
-        assert precision == "float32"
-        return result
-
-    methods = {("cpu", "float32"): lambda: None, ("mps", "float32"): run_mps}
-    monkeypatch.setattr(
-        _dispatch, "_backend_available", lambda backend: backend == "mps"
-    )
-
-    actual = _dispatch.dispatch(
-        "mps", "float32", methods, value, state=expected_state, precision="float64"
-    )
-
-    assert actual is result
+from ao_core.dispatch import Backend, Precision, dispatch, fastest_backend
 
 
 @pytest.mark.parametrize(
-    ("register_method", "available"), [(False, True), (True, False)]
+    ("cuda", "mps", "supported", "expected"),
+    [
+        (True, True, (Backend.CUDA, Backend.MPS, Backend.CPU), Backend.CUDA),
+        (False, True, (Backend.CUDA, Backend.MPS, Backend.CPU), Backend.MPS),
+        (False, False, (Backend.CUDA, Backend.MPS, Backend.CPU), Backend.CPU),
+        (True, True, (Backend.CPU, Backend.MPS), Backend.MPS),
+        (True, True, (Backend.CPU, Backend.SIMPLE), Backend.CPU),
+        (False, False, (Backend.SIMPLE,), Backend.SIMPLE),
+    ],
 )
-def test_mps_falls_back_to_cpu_at_the_same_precision(
-    monkeypatch, register_method, available
+def test_fastest_backend_prefers_available_supported_backends(
+    monkeypatch, cuda, mps, supported, expected,
 ):
-    def run_cpu(precision):
-        return ("cpu", precision)
-
-    methods = {("cpu", "float32"): run_cpu, ("cpu", "float64"): run_cpu}
-    if register_method:
-        methods["mps", "float32"] = lambda: ("mps", "float32")
-    monkeypatch.setattr(_dispatch, "_backend_available", lambda backend: available)
-
-    assert _dispatch.dispatch("mps", "float32", methods) == ("cpu", "float32")
+    torch = SimpleNamespace(
+        backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: mps)),
+        cuda=SimpleNamespace(is_available=lambda: cuda),
+    )
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    assert fastest_backend(supported) is expected
 
 
-def test_missing_optional_metal_dependency_falls_back(monkeypatch):
+def test_fastest_backend_handles_missing_accelerators(monkeypatch):
     monkeypatch.setitem(sys.modules, "torch", None)
+    assert fastest_backend() == Backend.CPU
+    with pytest.raises(ValueError, match="None of the supported backends"):
+        fastest_backend((Backend.CUDA, Backend.MPS))
+
+
+def test_backend_members_keep_string_inputs_compatible(monkeypatch):
+    monkeypatch.setitem(sys.modules, "torch", None)
+    assert fastest_backend(("mps", "cpu")) is Backend.CPU
+
+    assert dispatch(
+        "legacy", "mps", "float32",
+        {("cpu", "float32"): lambda: 1},
+        fallbacks={"mps": "cpu"},
+    ) == 1
+    assert dispatch(
+        "legacy", "simple", "float64",
+        {(Backend.CPU, Precision.F64): lambda *, precision: precision},
+        fallbacks={("simple", "float64"): (Backend.CPU, Precision.F64)},
+    ) is Precision.F64
+
+
+def test_dispatch_calls_only_the_selected_pair_and_forwards_arguments():
+    value, expected_state, result = object(), object(), object()
+
+    def run(argument, *, state, precision):
+        assert argument is value
+        assert state is expected_state
+        assert precision == Precision.F32
+        return result
+
+    def fail(*args, **kwargs):
+        pytest.fail("Dispatch invoked an unselected method")
+
+    assert dispatch(
+        "example", Backend.CPU, Precision.F32,
+        {(Backend.CPU, Precision.F64): fail, (Backend.CPU, Precision.F32): run},
+        value, state=expected_state,
+    ) is result
+
+
+def test_dispatch_rejects_unknown_backends():
+    with pytest.raises(ValueError, match="Unknown dispatch backend 'other'"):
+        dispatch("example", "other", Precision.F32, {("other", Precision.F32): dict})
+
+
+def test_simple_requires_an_explicit_fallback():
+    methods = {(Backend.CPU, Precision.F64): lambda: Backend.CPU}
+    with pytest.raises(KeyError, match="no available method for simple/float64"):
+        dispatch("example", Backend.SIMPLE, Precision.F64, methods)
+    assert dispatch("example", Backend.SIMPLE, Precision.F64, methods, fallbacks={Backend.SIMPLE: Backend.CPU}) == Backend.CPU
+
+
+@pytest.mark.parametrize("accelerator", [Backend.MPS, Backend.CUDA])
+@pytest.mark.parametrize(
+    ("registered", "available"), [(False, True), (True, False), (True, True)],
+)
+def test_accelerators_default_to_cpu_at_the_requested_precision(
+    monkeypatch, accelerator, registered, available,
+):
+    # Only the requested accelerator is available in the simulated Torch runtime.
+    torch = SimpleNamespace(
+        backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: available and accelerator == Backend.MPS)),
+        cuda=SimpleNamespace(is_available=lambda: available and accelerator == Backend.CUDA),
+    )
+    monkeypatch.setitem(sys.modules, "torch", torch)
     methods = {
-        ("cpu", "float32"): lambda: "cpu",
-        ("mps", "float32"): lambda: "mps",
+        (Backend.CPU, Precision.F32): lambda *, precision: (Backend.CPU, precision),
+        (Backend.CPU, Precision.F64): lambda *, precision: (Backend.CPU, precision),
     }
-
-    assert _dispatch.dispatch("mps", "float32", methods) == "cpu"
-
-
-def test_cpu_method_is_required_at_the_requested_precision():
-    methods = {("cpu", "float64"): lambda: None, ("mps", "float32"): lambda: None}
-
-    with pytest.raises(ValueError, match="CPU method for precision='float32'"):
-        _dispatch.dispatch("mps", "float32", methods)
+    if registered:
+        methods[accelerator, Precision.F32] = lambda: (accelerator, Precision.F32)
+    expected = accelerator if registered and available else Backend.CPU
+    assert dispatch("example", accelerator, Precision.F32, methods) == (expected, Precision.F32)
 
 
-def test_arbitrary_keywords_do_not_opt_in_to_precision():
-    def run_cpu(**kwargs):
-        return kwargs
+def test_accelerator_fallback_requires_a_cpu_method_at_the_requested_precision():
+    with pytest.raises(KeyError, match="fallback cpu/float32"):
+        dispatch("example", Backend.MPS, Precision.F32, {(Backend.CPU, Precision.F64): dict})
 
-    methods = {("cpu", "float32"): run_cpu}
 
-    assert _dispatch.dispatch(
-        "cpu", "float32", methods, precision="float64", value=3
-    ) == {
-        "value": 3,
+def test_exact_fallback_overrides_backend_rule_and_forwards_selected_precision():
+    methods = {
+        (Backend.CPU, Precision.F32): lambda *, precision: precision,
+        (Backend.CPU, Precision.F64): lambda *, precision: precision,
     }
+    assert dispatch(
+        "example", Backend.MPS, Precision.F32, methods,
+        fallbacks={Backend.MPS: Backend.CPU, (Backend.MPS, Precision.F32): (Backend.CPU, Precision.F64)},
+    ) == Precision.F64
 
 
-def test_positional_only_method_parameter_is_forwarded_as_an_ordinary_argument():
-    def run_cpu(precision, /, **kwargs):
-        return precision, kwargs
+@pytest.mark.parametrize("fallbacks", [{Backend.MPS: None}, {Backend.MPS: Backend.CPU, (Backend.MPS, Precision.F32): None}])
+def test_none_disables_fallback_but_leaves_the_requested_method_available(monkeypatch, fallbacks):
+    methods = {(Backend.CPU, Precision.F32): lambda: Backend.CPU, (Backend.MPS, Precision.F32): lambda: Backend.MPS}
+    monkeypatch.setitem(sys.modules, "torch", None)
+    with pytest.raises(KeyError, match="no available method for mps/float32"):
+        dispatch("example", Backend.MPS, Precision.F32, methods, fallbacks=fallbacks)
+    torch = SimpleNamespace(backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: True)))
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    assert dispatch("example", Backend.MPS, Precision.F32, methods, fallbacks=fallbacks) == Backend.MPS
 
-    methods = {("cpu", "float32"): run_cpu}
 
-    assert _dispatch.dispatch("cpu", "float32", methods, "argument") == ("argument", {})
+def test_dispatch_does_not_chain_fallbacks_or_retry_failed_methods(monkeypatch):
+    monkeypatch.setitem(sys.modules, "torch", None)
+    with pytest.raises(KeyError, match="fallback cuda/float32"):
+        dispatch(
+            "example", Backend.MPS, Precision.F32,
+            {(Backend.CPU, Precision.F32): dict, (Backend.CUDA, Precision.F32): dict},
+            fallbacks={Backend.MPS: Backend.CUDA, Backend.CUDA: Backend.CPU},
+        )
 
+    def fail():
+        raise RuntimeError("calculation failed")
 
-def test_callable_without_signature_metadata_receives_ordinary_arguments():
-    methods = {("cpu", "float32"): dict}
-
-    assert _dispatch.dispatch("cpu", "float32", methods, value=3) == {"value": 3}
+    with pytest.raises(RuntimeError, match="calculation failed"):
+        dispatch(
+            "example", Backend.SIMPLE, Precision.F64,
+            {(Backend.SIMPLE, Precision.F64): fail, (Backend.CPU, Precision.F64): dict},
+            fallbacks={Backend.SIMPLE: Backend.CPU},
+        )
